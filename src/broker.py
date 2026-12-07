@@ -1,6 +1,16 @@
 import socket, sys, threading, time
 import wire
+from dedup import BoundedSet, DEDUP_WINDOW
 from topics import candidate_filters, matches, valid_filter, valid_topic
+
+
+def addr_key(host, port):
+    # Ordem total entre endereços (IP, porta). Serve para decidir qual dos
+    # dois vizinhos inicia a sessão: o de endereço menor.
+    try:
+        return (tuple(int(x) for x in host.split(".")), port)
+    except ValueError:
+        return ((0, 0, 0, 0), port)
 
 
 class Broker:
@@ -32,8 +42,24 @@ class Broker:
         self.next_session = 1
         self.stop = threading.Event()
 
-        # Para cada subscritor, guardamos os pacotes que ainda não tiveram ACK.
+        # Para cada destino (subscritor ou vizinho), guardamos os pacotes que
+        # ainda não tiveram ACK.
         self.retransmit = {}
+
+        # Fase 4: vizinhos que a configuração dá (chave peer), sessões já
+        # estabelecidas com eles e a tabela de rotas: filtro -> {sessões de
+        # vizinhos que o anunciaram}. Só há vizinhos imediatos.
+        self.peer_cfg = []
+        for value, _ in cfg.all("peer"):
+            host, port = value.rsplit(":", 1)
+            self.peer_cfg.append((host, int(port)))
+        self.peer_hosts = {h for h, _ in self.peer_cfg}
+        self.peers = {}
+        self.routes = {}
+
+        # Serializa o envio dos anúncios, para um RSUB e o RUNSUB seguinte
+        # nunca trocarem de ordem. Ordem dos locks: ctl_lock -> lock.
+        self.ctl_lock = threading.Lock()
 
     def warn(self, msg):
         print("[broker %s] %s" % (self.ident, msg), file=sys.stderr, flush=True)
@@ -50,6 +76,13 @@ class Broker:
         threading.Thread(target=self.accept_loop, daemon=True).start()
         threading.Thread(target=self.retransmit_loop, daemon=True).start()
         threading.Thread(target=self.evict_loop, daemon=True).start()
+
+        # Entre dois vizinhos, só um inicia a sessão: o de endereço menor.
+        me = addr_key(self.bind, self.control_port)
+        for host, port in self.peer_cfg:
+            if me < addr_key(host, port):
+                threading.Thread(target=self.peer_loop, args=(host, port), daemon=True).start()
+
         deadline = time.time() + self.duration
         try:
             while time.time() < deadline:
@@ -80,7 +113,7 @@ class Broker:
                         sock.close()
                     except OSError:
                         pass
-            for st in list(self.subs.values()):
+            for st in list(self.subs.values()) + list(self.peers.values()):
                 try:
                     st["conn"].shutdown(socket.SHUT_RDWR)
                 except OSError:
@@ -112,6 +145,13 @@ class Broker:
             if first is None or first[0] != wire.T_HELLO:
                 return
             role, udp_port, cid = wire.dec_hello(first[2])
+
+            # Um vizinho: só aceitamos quem a configuração indica como peer.
+            if role == wire.ROLE_BROKER:
+                if udp_port != 0 and addr[0] in self.peer_hosts:
+                    self._run_peer(conn, rdr, (addr[0], udp_port), cid, True)
+                return
+
             if role not in (wire.ROLE_PUB, wire.ROLE_SUB) or udp_port == 0:
                 return
             udp_addr = (addr[0], udp_port)
@@ -147,12 +187,15 @@ class Broker:
                             self.table.setdefault(text, {})[sid] = qos
                             self._refresh(text)
                         status = 0
+                        # Os vizinhos ficam a saber do novo interesse.
+                        self._sync_peers()
                 elif mtype == wire.T_UNSUB and role == wire.ROLE_SUB:
                     with self.lock:
                         self._drop(text, sid)
                         self._refresh(text)
                         self._purge_pending(sid)
                     status = 0
+                    self._sync_peers()
                 conn.sendall(wire.enc_ack(status))
         except (OSError, IndexError, ValueError):
             pass
@@ -170,10 +213,133 @@ class Broker:
                         self.retransmit.pop(udp_addr, None)
                     if self.by_addr.get(udp_addr) == sid:
                         del self.by_addr[udp_addr]
+                self._sync_peers()
             try:
                 conn.close()
             except OSError:
                 pass
+
+    # --- fase 4: sessões entre brokers vizinhos -------------------------------
+    def peer_loop(self, host, port):
+        # Corre no broker de endereço menor: liga-se ao vizinho como qualquer
+        # outro cliente, anuncia-se como broker e volta a tentar se a sessão
+        # cair ou se o vizinho ainda não estiver de pé.
+        while not self.stop.is_set():
+            conn = None
+            try:
+                conn = socket.create_connection((host, port), timeout=2,
+                                                source_address=(self.bind, 0))
+                conn.settimeout(5)
+                conn.sendall(wire.enc_hello(wire.ROLE_BROKER, self.data_port, self.ident))
+                rdr = wire.FrameReader(conn)
+                m = rdr.read()
+                if m is not None and m[0] == wire.T_WELCOME:
+                    conn.settimeout(None)
+                    data_port, _ = wire.dec_welcome(m[2])
+                    self._run_peer(conn, rdr, (host, data_port), "%s:%d" % (host, port), False)
+            except (OSError, ValueError):
+                pass
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+            self.stop.wait(0.5)
+
+    def _run_peer(self, conn, rdr, udp_addr, cid, send_welcome):
+        # Parte comum às duas pontas da sessão. Depois do HELLO/WELCOME o
+        # vizinho fica a saber a porta de dados do outro, e daí em diante só
+        # trocam RSUB/RUNSUB pelo TCP (sem ACK: o TCP já é fiável).
+        with self.lock:
+            if udp_addr in self.by_addr:
+                return                      # já há uma sessão com este vizinho
+            sid = self.next_session
+            self.next_session += 1
+            self.by_addr[udp_addr] = sid
+        try:
+            if send_welcome:
+                conn.sendall(wire.enc_welcome(self.data_port, sid))
+            with self.lock:
+                self.peers[sid] = {"addr": udp_addr, "tx": 0, "id": cid, "conn": conn,
+                                   "last_seen": time.time(), "announced": set()}
+            # Só depois do WELCOME é que podemos enviar anúncios: o primeiro
+            # que o outro lado lê tem de ser o WELCOME.
+            self._sync_peers()
+            while True:
+                m = rdr.read()
+                if m is None or m[0] == wire.T_BYE:
+                    break
+                mtype, _, payload = m
+                text = payload.decode(errors="replace")
+                if mtype == wire.T_RSUB and valid_filter(text):
+                    with self.lock:
+                        self.routes.setdefault(text, set()).add(sid)
+                    self._sync_peers()
+                elif mtype == wire.T_RUNSUB:
+                    with self.lock:
+                        owners = self.routes.get(text)
+                        if owners is not None:
+                            owners.discard(sid)
+                            if not owners:
+                                del self.routes[text]
+                    self._sync_peers()
+        except (OSError, IndexError, ValueError):
+            pass
+        finally:
+            with self.lock:
+                self._drop_peer_locked(sid, udp_addr)
+            # Os outros vizinhos ficam a saber que as rotas deste desapareceram.
+            self._sync_peers()
+
+    def _drop_peer_locked(self, sid, udp_addr=None):
+        # Chamado com self.lock. Esquece o vizinho, as rotas que ele anunciou
+        # e os pacotes que tínhamos por lhe entregar.
+        st = self.peers.pop(sid, None)
+        if st is not None:
+            udp_addr = st["addr"]
+        for f in list(self.routes):
+            self.routes[f].discard(sid)
+            if not self.routes[f]:
+                del self.routes[f]
+        if udp_addr is not None:
+            if self.by_addr.get(udp_addr) == sid:
+                del self.by_addr[udp_addr]
+            self.retransmit.pop(udp_addr, None)
+        if st is not None:
+            try:
+                st["conn"].shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                st["conn"].close()
+            except OSError:
+                pass
+
+    def _sync_peers(self):
+        # Para cada vizinho P, o conjunto que lhe devemos anunciar é: os
+        # filtros dos nossos subscritores e os filtros que outros vizinhos
+        # (que não P) nos anunciaram. É o split horizon aplicado às
+        # subscrições. Enviamos só a diferença para o que já anunciámos.
+        with self.ctl_lock:
+            out = []
+            with self.lock:
+                for psid, p in self.peers.items():
+                    want = set(self.table)
+                    for f, owners in self.routes.items():
+                        if owners - {psid}:
+                            want.add(f)
+                    have = p["announced"]
+                    for f in sorted(want - have):
+                        out.append((p["conn"], wire.enc_rsub(f)))
+                    for f in sorted(have - want):
+                        out.append((p["conn"], wire.enc_runsub(f)))
+                    p["announced"] = want
+            for conn, frame in out:
+                try:
+                    conn.sendall(frame)
+                except OSError:
+                    pass
 
     def _drop(self, flt, sid):
         # Este método é chamado com self.lock já adquirido.
@@ -220,7 +386,7 @@ class Broker:
         for t, info in self.topics.items():
             if flt is None or matches(flt, t):
                 info["subs"] = self._resolve(t)
-    
+
     def _purge_pending(self, sid):
         # Chamado com self.lock. Descarta da fila do subscritor os pacotes
         # de tópicos que já não lhe correspondem (depois de um UNSUB).
@@ -237,14 +403,11 @@ class Broker:
         if not pending:
             del self.retransmit[st["addr"]]
 
-    def _is_duplicate_pub(self, sid_pub, tx_seq):
-        # Chamado com self.lock adquirido. O conjunto vive com a sessão do
-        # publicador (self.pubs) e desaparece quando ela fecha.
-        seen = self.pubs[sid_pub].setdefault("seen", set())
-        if tx_seq in seen:
-            return True
-        seen.add(tx_seq)
-        return False
+    def _is_duplicate(self, st, tx_seq):
+        # Chamado com self.lock adquirido. A tabela tem tamanho limitado e
+        # vive com a sessão de quem enviou (publicador ou vizinho).
+        seen = st.setdefault("seen", BoundedSet(DEDUP_WINDOW))
+        return not seen.add_new(tx_seq)
 
     # Depois do controlo, estas rotinas tratam dos DATA, ACKs e retransmissões.
     def retransmit_loop(self):
@@ -266,21 +429,33 @@ class Broker:
             time.sleep(0.05)
 
     def evict_loop(self):
+        # Quem deixa de confirmar durante evict_after, tendo algo por receber,
+        # é expulso. Vale para subscritores e para vizinhos.
         while not self.stop.is_set():
             now = time.time()
+            changed = False
             with self.lock:
                 expired = [sid for sid, s in self.subs.items()
                            if s["addr"] in self.retransmit
                            and now - s["last_seen"] >= self.evict_after]
                 for sid in expired:
                     self._evict_subscriber(sid)
+                gone = [sid for sid, p in self.peers.items()
+                        if p["addr"] in self.retransmit
+                        and now - p["last_seen"] >= self.evict_after]
+                for sid in gone:
+                    self._drop_peer_locked(sid)
+                changed = bool(expired or gone)
+            if changed:
+                self._sync_peers()
             time.sleep(0.1)
 
     def on_udp_ack(self, addr, tx_seq):
         with self.lock:
             sid = self.by_addr.get(addr)
-            if sid in self.subs:
-                self.subs[sid]["last_seen"] = time.time()
+            st = self.subs.get(sid) or self.peers.get(sid)
+            if st is not None:
+                st["last_seen"] = time.time()
             pending = self.retransmit.get(addr)
             if pending is None:
                 return
@@ -288,47 +463,73 @@ class Broker:
             if not pending:
                 del self.retransmit[addr]
 
+    def _enqueue(self, st, qos, msg_id, topic, content, targets):
+        # Chamado com self.lock. Cada salto tem o seu próprio contador de
+        # sequência: o tx_seq de quem nos enviou não é reutilizado.
+        seq, st["tx"] = st["tx"], wire.seq_next(st["tx"])
+        pkt = wire.enc_data(qos, seq, msg_id, topic, content)
+        queue = self.retransmit.setdefault(st["addr"], {})
+        if not queue:
+            st["last_seen"] = time.time()
+        queue[seq] = {"pkt": pkt, "last": time.time(), "topic": topic}
+        targets.append((st["addr"], pkt))
+
     def on_data(self, data, addr):
         d = wire.dec_data(data)
         if d is None or not valid_topic(d[3]):
             return
-        _, tx_seq, msg_id, topic, content = d
+        hdr_qos, tx_seq, msg_id, topic, content = d
         with self.lock:
-            sid_pub = self.by_addr.get(addr)
-            if sid_pub not in self.pubs:
+            sid_src = self.by_addr.get(addr)
+            if sid_src in self.pubs:
+                # Veio de um publicador: o fluxo tem de estar registado.
+                st = self.pubs[sid_src]
+                info = self.topics.get(topic)
+                qos_flow = info["qos"] if info is not None else None
+                subs = info["subs"] if info is not None else {}
+            elif sid_src in self.peers:
+                # Veio de um vizinho: o fluxo foi registado noutro broker, por
+                # isso o qos do fluxo viaja no cabeçalho.
+                st = self.peers[sid_src]
+                qos_flow = hdr_qos if hdr_qos in (1, 2) else None
+                subs = self._resolve(topic)
+            else:
                 return
+            st["last_seen"] = time.time()
 
-            # O ACK do publicador é tratado mesmo quando o DATA é repetido.
-            # O que não fazemos é encaminhar esse DATA outra vez.
-            duplicate = self._is_duplicate_pub(sid_pub, tx_seq)
-            self.pubs[sid_pub]["last_seen"] = time.time()
-            info = self.topics.get(topic)
+            # O ACK a quem enviou é tratado mesmo quando o DATA é repetido.
+            # Um DATA repetido não é encaminhado outra vez, em qos=1 nem em
+            # qos=2: a diferença G1/G2 está no subscritor, que só em G2
+            # mantém a tabela de duplicados.
+            duplicate = qos_flow is not None and self._is_duplicate(st, tx_seq)
             targets = []
-            if info is not None and not duplicate:
-                qos_flow = info["qos"]
-                for sid, q in info["subs"].items():
+            if qos_flow is not None and not duplicate:
+                # Subscritores deste broker.
+                for sid, q in subs.items():
                     s = self.subs.get(sid)
                     if s is None:
                         continue
-                    # Cada salto tem o seu próprio contador de sequência:
-                    # o tx_seq do publicador não é reutilizado para o subscritor.
-                    seq, s["tx"] = s["tx"], wire.seq_next(s["tx"])
-                    pkt = wire.enc_data(min(q, qos_flow), seq, msg_id, topic, content)
-                    queue = self.retransmit.setdefault(s["addr"], {})
-                    if not queue:
-                        s["last_seen"] = time.time()
-                    queue[seq] = {"pkt": pkt, "last": time.time(), "topic": topic}
-                    targets.append((s["addr"], min(q, qos_flow), seq, pkt))
+                    self._enqueue(s, min(q, qos_flow), msg_id, topic, content, targets)
+                # Vizinhos com interesse: uma cópia por vizinho, e nunca de
+                # volta para aquele de onde a publicação veio (split horizon).
+                vizinhos = set()
+                for f in candidate_filters(topic):
+                    vizinhos |= self.routes.get(f, set())
+                vizinhos.discard(sid_src)
+                for pid in vizinhos:
+                    p = self.peers.get(pid)
+                    if p is not None:
+                        self._enqueue(p, qos_flow, msg_id, topic, content, targets)
         try:
             self.udp.sendto(wire.enc_udp_ack(tx_seq), addr)
         except OSError:
             pass
         if duplicate:
             return
-        for dest, qos, tx, pkt in targets:
+        for dest, pkt in targets:
             try:
                 self.udp.sendto(pkt, dest)
             except OSError as e:
-                # Não falhamos a entrega aos outros subscritores por causa
+                # Não falhamos a entrega aos outros destinos por causa
                 # de um destino; a fila fica pronta para a retransmissão.
                 self.warn("sendto %s: %r" % (dest, e))

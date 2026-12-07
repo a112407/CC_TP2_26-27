@@ -1,5 +1,6 @@
 import socket, sys, threading, time
 import wire
+from dedup import BoundedSet, DEDUP_WINDOW
 from logutil import DeliveryLog
 
 
@@ -25,7 +26,7 @@ def run_subscriber(cfg, ident):
     broker_data = (host, data_port)
 
     stop = threading.Event()
-    seen = set()   # (topic, mid) já registados; só é consultado em qos=2
+    seen = BoundedSet(DEDUP_WINDOW)   # (topic, mid) recentes; só é consultado em qos=2
 
     def recv_loop():
         udp.settimeout(0.2)
@@ -47,9 +48,8 @@ def run_subscriber(cfg, ident):
             # G2 (qos=2): elimina duplicados. O ACK já foi enviado acima,
             # por isso o broker pára de retransmitir mesmo para um duplicado.
             if qos == 2:
-                if (topic, mid) in seen:
+                if not seen.add_new((topic, mid)):
                     continue
-                seen.add((topic, mid))
             log.write(topic, mid)
 
     threading.Thread(target=recv_loop, daemon=True).start()

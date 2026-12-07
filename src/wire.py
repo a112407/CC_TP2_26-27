@@ -12,7 +12,7 @@ def seq_lt(a, b):
     return d != 0 and d < (SEQ_MOD >> 1)
 
 
-T_REG, T_SUB, T_UNSUB, T_HELLO, T_WELCOME, T_ACK, T_BYE = 1, 2, 3, 4, 5, 6, 7
+T_REG, T_SUB, T_UNSUB, T_HELLO, T_WELCOME, T_ACK, T_BYE, T_RSUB, T_RUNSUB = 1, 2, 3, 4, 5, 6, 7, 8, 9
 ROLE_PUB, ROLE_SUB, ROLE_BROKER = 1, 2, 3
 CTRL_HEAD = 4
 MAX_PAYLOAD = 65535
@@ -86,7 +86,13 @@ def enc_sub(flt, qos):
 def enc_unsub(flt):
     return enc_frame(T_UNSUB, flt.encode())
 
+def enc_rsub(flt):
+    return enc_frame(T_RSUB, flt.encode())
 
+
+def enc_runsub(flt):
+    return enc_frame(T_RUNSUB, flt.encode())
+    
 def enc_ack(status=0):
     return enc_frame(T_ACK, be(status, 1))
 
