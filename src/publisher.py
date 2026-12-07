@@ -1,9 +1,7 @@
 import socket, sys, threading, time
 import wire
+from rto import RttEstimator
 from logutil import DeliveryLog
-
-
-ACK_TIMEOUT = wire.RTO
 
 
 def run_publisher(cfg, ident):
@@ -14,14 +12,15 @@ def run_publisher(cfg, ident):
 
     udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     udp.bind(("0.0.0.0", 0))
-    tcp = socket.create_connection((host, port))
+    tcp = wire.connect_retry(host, port)
+    tcp.settimeout(None)
+    rdr = wire.FrameReader(tcp)
     tcp.sendall(wire.enc_hello(wire.ROLE_PUB, udp.getsockname()[1], ident))
-    m = wire.FrameReader(tcp).read()
+    m = rdr.read()
     if m is None or m[0] != wire.T_WELCOME:
         raise SystemExit("sessão recusada")
     data_port, _ = wire.dec_welcome(m[2])
     broker_data = (host, data_port)
-    rdr = wire.FrameReader(tcp)
     # Antes de publicar, o broker tem de conhecer todos os fluxos deste
     # publicador.
     for topic, o in cfg.all("publish"):
@@ -30,8 +29,12 @@ def run_publisher(cfg, ident):
         if r is None or r[0] != wire.T_ACK or r[2][0] != 0:
             raise SystemExit("registo recusado: " + topic)
 
+    est = RttEstimator(wire.RTO_INITIAL, wire.RTO_MIN, wire.RTO_MAX)
     pending = {}
     lock = threading.Lock()
+    # Janela deslizante (selective repeat): no máximo WINDOW publicações por
+    # confirmar. A thread dos ACKs avisa quando abre espaço na janela.
+    window_open = threading.Condition(lock)
     stop = threading.Event()
 
     def ack_loop():
@@ -47,7 +50,12 @@ def run_publisher(cfg, ident):
             if ack is None:
                 continue
             with lock:
-                pending.pop(ack, None)
+                st = pending.pop(ack, None)
+                # Karn: só pacotes nunca retransmitidos dão amostras de RTT.
+                if st is not None and st["retx"] == 0:
+                    est.sample(time.time() - st["first"])
+                if st is not None:
+                    window_open.notify()
 
     def resend_loop():
         # Os pacotes sem ACK ficam pendentes até serem confirmados ou até
@@ -56,7 +64,7 @@ def run_publisher(cfg, ident):
             now = time.time()
             with lock:
                 due = [(tx_seq, state) for tx_seq, state in pending.items()
-                       if now - state["last"] >= ACK_TIMEOUT]
+                       if now - state["last"] >= est.timeout(state["retx"])]
             for tx_seq, state in due:
                 try:
                     udp.sendto(state["pkt"], broker_data)
@@ -65,6 +73,7 @@ def run_publisher(cfg, ident):
                 with lock:
                     if tx_seq in pending and pending[tx_seq] is state:
                         state["last"] = now
+                        state["retx"] += 1
             time.sleep(0.05)
 
     threads = [
@@ -90,12 +99,16 @@ def run_publisher(cfg, ident):
         if wait > 0:
             time.sleep(wait)
         seq, tx = tx, wire.seq_next(tx)
+        pkt = wire.enc_data(qos, seq, mid, topic, b"synthetic")
+        with lock:
+            # Janela cheia: espera que um ACK liberte uma posição.
+            while len(pending) >= wire.WINDOW:
+                window_open.wait(0.1)
+            now = time.time()
+            pending[seq] = {"pkt": pkt, "last": now, "first": now, "retx": 0}
         # Registamos antes do sendto para a publicação nunca aparecer depois
         # da entrega no log do subscritor (os relógios são guardados em ms).
         log.write(topic, mid)
-        pkt = wire.enc_data(qos, seq, mid, topic, b"synthetic")
-        with lock:
-            pending[seq] = {"pkt": pkt, "last": time.time()}
         try:
             udp.sendto(pkt, broker_data)
         except OSError as e:

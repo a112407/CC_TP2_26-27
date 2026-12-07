@@ -1,6 +1,11 @@
 SEQ_MOD = 1 << 32
 SEQ_MASK = SEQ_MOD - 1
-RTO = 0.25
+
+# Temporizadores e janela do EventCast (valores a justificar no relatório).
+RTO_INITIAL = 0.25   # RTO antes da primeira amostra de RTT (s)
+RTO_MIN = 0.05       # limite inferior do RTO (s): numa LAN o RTT é ~1 ms
+RTO_MAX = 2.0        # limite superior do RTO, também após o recuo exponencial (s)
+WINDOW = 32          # máx. de DATA por confirmar por destino (selective repeat)
 
 
 def seq_next(n):
@@ -16,6 +21,19 @@ T_REG, T_SUB, T_UNSUB, T_HELLO, T_WELCOME, T_ACK, T_BYE, T_RSUB, T_RUNSUB = 1, 2
 ROLE_PUB, ROLE_SUB, ROLE_BROKER = 1, 2, 3
 CTRL_HEAD = 4
 MAX_PAYLOAD = 65535
+
+def connect_retry(host, port, source=None, total=15.0):
+    # O broker pode ainda não estar à escuta (os três papéis arrancam ao mesmo
+    # tempo) ou o OSPF ainda não ter convergido: tenta de novo até ao prazo.
+    import socket, time
+    end = time.time() + total
+    while True:
+        try:
+            return socket.create_connection((host, port), timeout=2, source_address=source)
+        except OSError:
+            if time.time() >= end:
+                raise
+            time.sleep(0.2)
 
 
 def be(value, n):
@@ -72,6 +90,8 @@ def enc_welcome(data_port, session_id):
 
 
 def dec_welcome(p):
+    if len(p) < 6:
+        raise ValueError("WELCOME truncado")
     return rd(p, 0, 2), rd(p, 2, 4)
 
 
@@ -92,7 +112,8 @@ def enc_rsub(flt):
 
 def enc_runsub(flt):
     return enc_frame(T_RUNSUB, flt.encode())
-    
+
+
 def enc_ack(status=0):
     return enc_frame(T_ACK, be(status, 1))
 

@@ -1,4 +1,7 @@
 def valid_topic(t):
+    # O comprimento do tópico viaja num só byte no DATA: no máximo 255 bytes.
+    if len(t.encode()) > 255:
+        return False
     p = t.split("/")
     return len(p) == 3 and all(p) and "*" not in t
 

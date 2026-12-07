@@ -1,6 +1,8 @@
 import socket, sys, threading, time
+from collections import deque
 import wire
 from dedup import BoundedSet, DEDUP_WINDOW
+from rto import RttEstimator
 from topics import candidate_filters, matches, valid_filter, valid_topic
 
 
@@ -43,8 +45,11 @@ class Broker:
         self.stop = threading.Event()
 
         # Para cada destino (subscritor ou vizinho), guardamos os pacotes que
-        # ainda não tiveram ACK.
-        self.retransmit = {}
+        # ainda não tiveram ACK (no máximo wire.WINDOW: a janela), os que
+        # esperam por espaço na janela e o estimador de RTT desse destino.
+        self.retransmit = {}   # addr -> {tx_seq: estado}  (em trânsito)
+        self.backlog = {}      # addr -> deque de (tx_seq, pkt, topic)
+        self.est = {}          # addr -> RttEstimator
 
         # Fase 4: vizinhos que a configuração dá (chave peer), sessões já
         # estabelecidas com eles e a tabela de rotas: filtro -> {sessões de
@@ -193,7 +198,12 @@ class Broker:
                     with self.lock:
                         self._drop(text, sid)
                         self._refresh(text)
-                        self._purge_pending(sid)
+                        out = self._purge_pending(sid)
+                    for dest, pkt in out:
+                        try:
+                            self.udp.sendto(pkt, dest)
+                        except OSError:
+                            pass
                     status = 0
                     self._sync_peers()
                 conn.sendall(wire.enc_ack(status))
@@ -210,7 +220,7 @@ class Broker:
                     self.subs.pop(sid, None)
                     self.pubs.pop(sid, None)
                     if udp_addr is not None:
-                        self.retransmit.pop(udp_addr, None)
+                        self._forget_dest(udp_addr)
                     if self.by_addr.get(udp_addr) == sid:
                         del self.by_addr[udp_addr]
                 self._sync_peers()
@@ -305,7 +315,7 @@ class Broker:
         if udp_addr is not None:
             if self.by_addr.get(udp_addr) == sid:
                 del self.by_addr[udp_addr]
-            self.retransmit.pop(udp_addr, None)
+            self._forget_dest(udp_addr)
         if st is not None:
             try:
                 st["conn"].shutdown(socket.SHUT_RDWR)
@@ -349,6 +359,14 @@ class Broker:
             if not inscritos:
                 del self.table[flt]
 
+    def _forget_dest(self, addr):
+        # Chamado com self.lock. Descarta tudo o que tínhamos por entregar a
+        # este destino: os pacotes em trânsito, os que esperavam pela janela
+        # e o estimador de RTT.
+        self.retransmit.pop(addr, None)
+        self.backlog.pop(addr, None)
+        self.est.pop(addr, None)
+
     def _evict_subscriber(self, sid):
         # Se um subscritor deixa de responder, removêmo-lo para não ficarmos
         # a retransmitir para sempre.
@@ -362,7 +380,7 @@ class Broker:
         self.subs.pop(sid, None)
         if self.by_addr.get(udp_addr) == sid:
             del self.by_addr[udp_addr]
-        self.retransmit.pop(udp_addr, None)
+        self._forget_dest(udp_addr)
         try:
             st["conn"].shutdown(socket.SHUT_RDWR)
         except OSError:
@@ -390,18 +408,29 @@ class Broker:
     def _purge_pending(self, sid):
         # Chamado com self.lock. Descarta da fila do subscritor os pacotes
         # de tópicos que já não lhe correspondem (depois de um UNSUB).
+        # Devolve os pacotes que entraram na janela e têm de ser enviados.
+        out = []
         st = self.subs.get(sid)
         if st is None:
-            return
-        pending = self.retransmit.get(st["addr"])
-        if not pending:
-            return
-        for seq, state in list(pending.items()):
-            info = self.topics.get(state["topic"])
-            if info is None or sid not in info["subs"]:
-                del pending[seq]
-        if not pending:
-            del self.retransmit[st["addr"]]
+            return out
+        def wanted(topic):
+            info = self.topics.get(topic)
+            return info is not None and sid in info["subs"]
+
+        addr = st["addr"]
+        pending = self.retransmit.get(addr)
+        if pending:
+            for seq, state in list(pending.items()):
+                if not wanted(state["topic"]):
+                    del pending[seq]
+        queue = self.backlog.get(addr)
+        if queue:
+            self.backlog[addr] = deque(e for e in queue if wanted(e[2]))
+        # Os pacotes descartados libertaram janela: promove os que esperavam.
+        self._fill_window(addr, out)
+        if not self.retransmit.get(addr):
+            self.retransmit.pop(addr, None)
+        return out
 
     def _is_duplicate(self, st, tx_seq):
         # Chamado com self.lock adquirido. A tabela tem tamanho limitado e
@@ -416,9 +445,12 @@ class Broker:
             due = []
             with self.lock:
                 for dest, pending in self.retransmit.items():
+                    est = self.est.get(dest)
                     for tx_seq, state in list(pending.items()):
-                        if now - state["last"] >= wire.RTO:
+                        # RTO do destino, com recuo exponencial por retransmissão.
+                        if now - state["last"] >= est.timeout(state["retx"]):
                             state["last"] = now
+                            state["retx"] += 1
                             due.append((dest, state["pkt"]))
             for dest, pkt in due:
                 try:
@@ -451,6 +483,7 @@ class Broker:
             time.sleep(0.1)
 
     def on_udp_ack(self, addr, tx_seq):
+        out = []
         with self.lock:
             sid = self.by_addr.get(addr)
             st = self.subs.get(sid) or self.peers.get(sid)
@@ -459,20 +492,52 @@ class Broker:
             pending = self.retransmit.get(addr)
             if pending is None:
                 return
-            pending.pop(tx_seq, None)
+            state = pending.pop(tx_seq, None)
+            # Karn: só um pacote nunca retransmitido dá uma amostra de RTT.
+            if state is not None and state["retx"] == 0 and addr in self.est:
+                self.est[addr].sample(time.time() - state["first"])
+            # Abriu espaço na janela: seguem os que estavam à espera.
+            self._fill_window(addr, out)
             if not pending:
                 del self.retransmit[addr]
+        for dest, pkt in out:
+            try:
+                self.udp.sendto(pkt, dest)
+            except OSError:
+                pass
+
+    def _fill_window(self, addr, targets):
+        # Chamado com self.lock. Passa da fila de espera para a janela tantos
+        # pacotes quantos couberem, e junta-os a targets para serem enviados.
+        queue = self.backlog.get(addr)
+        if not queue:
+            return
+        pending = self.retransmit.setdefault(addr, {})
+        while queue and len(pending) < wire.WINDOW:
+            seq, pkt, topic = queue.popleft()
+            now = time.time()
+            pending[seq] = {"pkt": pkt, "last": now, "first": now, "retx": 0, "topic": topic}
+            targets.append((addr, pkt))
+        if not queue:
+            del self.backlog[addr]
 
     def _enqueue(self, st, qos, msg_id, topic, content, targets):
         # Chamado com self.lock. Cada salto tem o seu próprio contador de
         # sequência: o tx_seq de quem nos enviou não é reutilizado.
         seq, st["tx"] = st["tx"], wire.seq_next(st["tx"])
         pkt = wire.enc_data(qos, seq, msg_id, topic, content)
-        queue = self.retransmit.setdefault(st["addr"], {})
-        if not queue:
+        addr = st["addr"]
+        if addr not in self.est:
+            self.est[addr] = RttEstimator(wire.RTO_INITIAL, wire.RTO_MIN, wire.RTO_MAX)
+        pending = self.retransmit.setdefault(addr, {})
+        if not pending:
+            # O prazo de expulsão conta a partir do momento em que passa a
+            # haver algo por entregar a este destino.
             st["last_seen"] = time.time()
-        queue[seq] = {"pkt": pkt, "last": time.time(), "topic": topic}
-        targets.append((st["addr"], pkt))
+        # Cada destino tem a sua janela: um subscritor parado só enche a sua
+        # e não atrasa os outros.
+        self.backlog.setdefault(addr, deque()).append((seq, pkt, topic))
+        self._fill_window(addr, targets)
 
     def on_data(self, data, addr):
         d = wire.dec_data(data)
