@@ -166,7 +166,7 @@ class Broker:
 
             # A partir daqui o cliente já sabe em que porta UDP deve falar
             # com o broker e nós conseguimos validar a origem dos datagramas.
-            conn.sendall(wire.enc_welcome(self.data_port, sid))
+            conn.sendall(wire.enc_welcome(self.data_port))
             while True:
                 m = rdr.read()
                 if m is None or m[0] == wire.T_BYE:
@@ -198,11 +198,12 @@ class Broker:
                         self._drop(text, sid)
                         self._refresh(text)
                         out = self._purge_pending(sid)
-                    for dest, pkt in out:
-                        try:
-                            self.udp.sendto(pkt, dest)
-                        except OSError:
-                            pass
+                        # Com o lock, como nos outros envios.
+                        for dest, pkt in out:
+                            try:
+                                self.udp.sendto(pkt, dest)
+                            except OSError:
+                                pass
                     status = 0
                     self._sync_peers()
                 conn.sendall(wire.enc_ack(status))
@@ -252,7 +253,7 @@ class Broker:
                 m = rdr.read()
                 if m is not None and m[0] == wire.T_WELCOME:
                     conn.settimeout(None)
-                    data_port, _ = wire.dec_welcome(m[2])
+                    data_port = wire.dec_welcome(m[2])
                     self._run_peer(conn, rdr, (host, data_port), "%s:%d" % (host, port), False)
             except (OSError, ValueError):
                 pass
@@ -276,7 +277,7 @@ class Broker:
             self.by_addr[udp_addr] = sid
         try:
             if send_welcome:
-                conn.sendall(wire.enc_welcome(self.data_port, sid))
+                conn.sendall(wire.enc_welcome(self.data_port))
             # Os anúncios para este vizinho saem por uma thread própria: se o
             # vizinho parar e o TCP encher, só esta thread fica bloqueada, e não
             # as sessões dos clientes nem a expulsão.
@@ -495,15 +496,17 @@ class Broker:
                         due.append((dest, tx_seq, state))
         for dest, tx_seq, state in due:
             # Entre a recolha e o envio pode ter chegado o ACK, um UNSUB ou uma
-            # expulsão: só enviamos se o pacote ainda estiver pendente.
+            # expulsão: só enviamos se o pacote ainda estiver pendente. O envio
+            # fica dentro do lock para nada se meter entre a verificação e o
+            # sendto (o sendto UDP não bloqueia).
             with self.lock:
                 if self.retransmit.get(dest, {}).get(tx_seq) is not state:
                     continue
-            try:
-                self.udp.sendto(state["pkt"], dest)
-            except OSError:
-                # O pacote continua na fila: a próxima volta tenta outra vez.
-                pass
+                try:
+                    self.udp.sendto(state["pkt"], dest)
+                except OSError:
+                    # O pacote continua na fila: a próxima volta tenta outra vez.
+                    pass
 
     def evict_loop(self):
         # Quem deixa de confirmar durante evict_after, tendo algo por receber,
@@ -560,11 +563,13 @@ class Broker:
             self._fill_window(addr, out)
             if not pending:
                 del self.retransmit[addr]
-        for dest, pkt in out:
-            try:
-                self.udp.sendto(pkt, dest)
-            except OSError:
-                pass
+            # Ainda com o lock: um UNSUB ou uma expulsão não se mete entre a
+            # entrada na janela e o envio.
+            for dest, pkt in out:
+                try:
+                    self.udp.sendto(pkt, dest)
+                except OSError:
+                    pass
 
     def _fill_window(self, addr, targets):
         # Chamado com self.lock. Passa da fila de espera para a janela tantos
@@ -650,16 +655,17 @@ class Broker:
                     p = self.peers.get(pid)
                     if p is not None:
                         self._enqueue(p, qos_flow, msg_id, topic, content, targets)
+            # Ainda com o lock: um UNSUB ou uma expulsão não se mete entre a
+            # decisão de entregar e o envio (o sendto UDP não bloqueia).
+            # Num duplicado G2, targets vem vazio.
+            for dest, pkt in targets:
+                try:
+                    self.udp.sendto(pkt, dest)
+                except OSError as e:
+                    # Não falhamos a entrega aos outros destinos por causa
+                    # de um destino; a fila fica pronta para a retransmissão.
+                    self.warn("sendto %s: %r" % (dest, e))
         try:
             self.udp.sendto(wire.enc_udp_ack(tx_seq), addr)
         except OSError:
             pass
-        if duplicate:
-            return
-        for dest, pkt in targets:
-            try:
-                self.udp.sendto(pkt, dest)
-            except OSError as e:
-                # Não falhamos a entrega aos outros destinos por causa
-                # de um destino; a fila fica pronta para a retransmissão.
-                self.warn("sendto %s: %r" % (dest, e))

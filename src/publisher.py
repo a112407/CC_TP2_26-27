@@ -154,6 +154,7 @@ def run_publisher(cfg, ident):
             # Registamos antes do sendto para a publicação nunca aparecer depois
             # da entrega no log do subscritor (os relógios são guardados em ms).
             log.write(topic, mid)
+            last_pub[0]= time.monotonic()
             try:
                 udp.sendto(pkt, broker_data)
             except OSError as e:
@@ -164,6 +165,7 @@ def run_publisher(cfg, ident):
     # start_after conta a partir da sessão estabelecida (Tabela 4).
     time.sleep(start_after)
     t0 = time.monotonic()
+    last_pub = [t0]
     # Prazo absoluto: hora da última publicação de todas as agendas + drain.
     # Mesmo com uma janela cheia e o broker parado, o publicador termina por
     # si (secção 5.2).
@@ -179,7 +181,7 @@ def run_publisher(cfg, ident):
 
     # drain: no máximo drain segundos a retransmitir depois da última
     # publicação; termina antes se tudo foi confirmado ou se a sessão caiu.
-    deadline = time.monotonic() + drain
+    deadline = last_pub[0] + drain
     while time.monotonic() < deadline and not dead.is_set():
         with lock:
             if not pending:
