@@ -5,14 +5,17 @@ from logutil import DeliveryLog
 
 
 def run_subscriber(cfg, ident):
-    # "at" conta a partir do arranque do processo (Tabela 5).
-    t_start = time.time()
+    # "at" conta a partir do arranque do processo (Tabela 5). Prazos e
+    # esperas usam o relógio monotónico, que não salta com acertos da hora
+    # do sistema; time.time() fica só para o timestamp do registo.
+    t_start = time.monotonic()
     host, port = cfg.get_addr("broker_control")
     log = DeliveryLog(cfg.get("log"), ident)
     duration = cfg.get_float("duration")
     t_end = t_start + duration
 
-    subs0 = [(flt, int(cfg.opt("subscribe", o, "qos"))) for flt, o in cfg.all("subscribe")]
+    subs0 = [(flt, cfg.opt_int("subscribe", o, "qos", allowed=(1, 2)))
+             for flt, o in cfg.all("subscribe")]
     # As ações são guardadas e ordenadas porque podem aparecer fora de ordem
     # no ficheiro de configuração.
     actions = []
@@ -22,16 +25,19 @@ def run_subscriber(cfg, ident):
         except ValueError:
             raise SystemExit("config: 'at = %s' não começa por um número" % at)
         if "subscribe" in o:
-            actions.append((when, "sub", o["subscribe"], int(cfg.opt("at", o, "qos"))))
+            actions.append((when, "sub", o["subscribe"],
+                            cfg.opt_int("at", o, "qos", allowed=(1, 2))))
         elif "unsubscribe" in o:
             actions.append((when, "unsub", o["unsubscribe"], 0))
         else:
             raise SystemExit("config: 'at = %s' sem subscribe= nem unsubscribe=" % at)
     actions.sort()
 
+    tcp = wire.connect_retry(host, port, total=max(0.5, min(15.0, t_end - time.monotonic())))
+    # O broker identifica-nos pelo IP de origem do TCP e pela porta UDP do
+    # HELLO: o UDP tem de sair pelo mesmo endereço que o TCP.
     udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    udp.bind(("0.0.0.0", 0))
-    tcp = wire.connect_retry(host, port, total=max(0.5, min(15.0, t_end - time.time())))
+    udp.bind((tcp.getsockname()[0], 0))
     tcp.settimeout(wire.HANDSHAKE_TIMEOUT)
     rdr = wire.FrameReader(tcp)
     try:
@@ -41,7 +47,7 @@ def run_subscriber(cfg, ident):
         m = None
     if m is None or m[0] != wire.T_WELCOME:
         raise SystemExit("sessão recusada")
-    data_port, _ = wire.dec_welcome(m[2])
+    data_port = wire.dec_welcome(m[2])
 
     # Os ACKs têm de sair pelo mesmo socket UDP que foi anunciado no HELLO.
     # É assim que o broker sabe a que subscritor pertencem.
@@ -54,11 +60,13 @@ def run_subscriber(cfg, ident):
         udp.settimeout(0.2)
         while not stop.is_set():
             try:
-                data, _ = udp.recvfrom(65535)
+                data, src = udp.recvfrom(65535)
             except socket.timeout:
                 continue
             except OSError:
                 continue
+            if src != broker_data:
+                continue                    # só aceitamos entregas do broker
             d = wire.dec_data(data)
             if d is None:
                 continue
@@ -87,7 +95,7 @@ def run_subscriber(cfg, ident):
         nonlocal session_ok
         if not session_ok:
             return False
-        left = t_end - time.time()
+        left = t_end - time.monotonic()
         if left <= 0:
             return False
         try:
@@ -113,7 +121,7 @@ def run_subscriber(cfg, ident):
         when = t_start + at
         if when >= t_end:
             break                      # ação depois do fim: não se executa
-        wait = when - time.time()
+        wait = when - time.monotonic()
         if wait > 0:
             time.sleep(wait)
         if kind == "sub":
@@ -123,7 +131,7 @@ def run_subscriber(cfg, ident):
 
     # Mantemos o processo vivo até à duração configurada para continuar
     # a receber mensagens que possam chegar entretanto.
-    rest = t_end - time.time()
+    rest = t_end - time.monotonic()
     if rest > 0:
         time.sleep(rest)
     stop.set()

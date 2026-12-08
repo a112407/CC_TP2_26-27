@@ -11,12 +11,16 @@ def run_publisher(cfg, ident):
     drain = cfg.get_float("drain")
     flows = []
     for topic, o in cfg.all("publish"):
-        flows.append((topic, int(cfg.opt("publish", o, "qos")),
-                      int(cfg.opt("publish", o, "count")), float(cfg.opt("publish", o, "rate"))))
+        flows.append((topic,
+                      cfg.opt_int("publish", o, "qos", allowed=(1, 2)),
+                      cfg.opt_int("publish", o, "count"),
+                      cfg.opt_float("publish", o, "rate", positive=True)))
 
-    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    udp.bind(("0.0.0.0", 0))
     tcp = wire.connect_retry(host, port)
+    # O broker identifica-nos pelo IP de origem do TCP e pela porta UDP do
+    # HELLO: o UDP tem de sair pelo mesmo endereço que o TCP.
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp.bind((tcp.getsockname()[0], 0))
     # Prazo para as respostas do broker durante o arranque da sessão: um broker
     # que aceita o TCP mas não responde não pode prender o publicador.
     tcp.settimeout(wire.HANDSHAKE_TIMEOUT)
@@ -26,7 +30,7 @@ def run_publisher(cfg, ident):
         m = rdr.read()
         if m is None or m[0] != wire.T_WELCOME:
             raise SystemExit("sessão recusada")
-        data_port, _ = wire.dec_welcome(m[2])
+        data_port = wire.dec_welcome(m[2])
         # Antes de publicar, o broker tem de conhecer todos os fluxos deste
         # publicador.
         for topic, qos, _, _ in flows:
@@ -40,11 +44,17 @@ def run_publisher(cfg, ident):
     broker_data = (host, data_port)
 
     est = RttEstimator(wire.RTO_INITIAL, wire.RTO_MIN, wire.RTO_MAX)
-    pending = {}
+    pending = {}          # tx_seq -> estado; o estado diz a que fluxo pertence
     lock = threading.Lock()
-    # Janela deslizante (selective repeat): no máximo WINDOW publicações por
-    # confirmar. A thread dos ACKs avisa quando abre espaço na janela.
+    # Janela deslizante (selective repeat) por fluxo: no máximo WINDOW
+    # publicações por confirmar em cada fluxo. Com uma janela só para o
+    # publicador, um fluxo sem ACKs bloqueava os outros (head-of-line).
+    # A thread dos ACKs avisa quando abre espaço numa janela.
+    inflight = [0] * len(flows)
     window_open = threading.Condition(lock)
+    # O tx_seq é um contador por salto (publicador -> broker), partilhado
+    # pelos fluxos; o msg_id é por fluxo e viaja inalterado até ao subscritor.
+    tx = [0]
     stop = threading.Event()
     # Sessão perdida: o broker fechou o TCP (terminou, foi morto, expulsou-nos).
     # A partir daí não vale a pena esperar por ACKs.
@@ -56,11 +66,13 @@ def run_publisher(cfg, ident):
         udp.settimeout(0.2)
         while not stop.is_set():
             try:
-                data, _ = udp.recvfrom(65535)
+                data, src = udp.recvfrom(65535)
             except socket.timeout:
                 continue
             except OSError:
                 continue
+            if src != broker_data:
+                continue                    # só aceitamos ACKs do broker
             ack = wire.dec_udp_ack(data)
             if ack is None:
                 continue
@@ -70,7 +82,10 @@ def run_publisher(cfg, ident):
                 if st is not None and st["retx"] == 0:
                     est.sample(time.monotonic() - st["first"])
                 if st is not None:
-                    window_open.notify()
+                    inflight[st["flow"]] -= 1
+                    # Cada fluxo espera pela sua janela: acordamos todos e
+                    # cada um volta a verificar a sua.
+                    window_open.notify_all()
 
     def resend_loop():
         # Os pacotes sem ACK ficam pendentes até serem confirmados ou até
@@ -111,48 +126,56 @@ def run_publisher(cfg, ident):
         t.start()
     threading.Thread(target=tcp_watch, daemon=True).start()
 
-    # A agenda guarda quando cada mensagem deve sair, contado desde o início
-    # da publicação.
-    sched = []
-    for topic, qos, count, rate in flows:
-        sched += [(k / rate, topic, qos, k) for k in range(count)]
-    sched.sort()
+    def flow_loop(i, topic, qos, count, rate):
+        # Uma thread por fluxo: cada fluxo segue o seu próprio ritmo (rate)
+        # e a sua própria janela, sem esperar pelos outros.
+        for mid in range(count):
+            # Intervalos com o relógio monotónico: não salta com acertos
+            # da hora do sistema.
+            wait = t0 + mid / rate - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            with lock:
+                # Janela deste fluxo cheia: espera que um ACK liberte uma posição.
+                while (inflight[i] >= wire.WINDOW and not dead.is_set()
+                       and time.monotonic() < hard_end):
+                    window_open.wait(0.1)
+                if dead.is_set() or inflight[i] >= wire.WINDOW:
+                    # Não chegou a ser publicada: não entra no registo.
+                    print("[publisher %s] %s: sessão perdida ou janela sem ACKs; "
+                          "a parar este fluxo" % (ident, topic), file=sys.stderr, flush=True)
+                    return
+                seq = tx[0]
+                tx[0] = wire.seq_next(seq)
+                pkt = wire.enc_data(qos, seq, mid, topic, b"synthetic")
+                now = time.monotonic()
+                pending[seq] = {"pkt": pkt, "last": now, "first": now, "retx": 0, "flow": i}
+                inflight[i] += 1
+            # Registamos antes do sendto para a publicação nunca aparecer depois
+            # da entrega no log do subscritor (os relógios são guardados em ms).
+            log.write(topic, mid)
+            try:
+                udp.sendto(pkt, broker_data)
+            except OSError as e:
+                # A mensagem já ficou registada e continua pendente, por isso
+                # a thread de retransmissão ainda pode tentar enviá-la.
+                print("[publisher %s] sendto: %r" % (ident, e), file=sys.stderr, flush=True)
 
-    tx = 0
     # start_after conta a partir da sessão estabelecida (Tabela 4).
     time.sleep(start_after)
-    t0 = time.time()
-    # Prazo absoluto: hora da última publicação da agenda + drain. Mesmo com a
-    # janela cheia e o broker parado, o publicador termina por si (secção 5.2).
-    hard_end = time.monotonic() + (sched[-1][0] if sched else 0.0) + drain
-    for rel, topic, qos, mid in sched:
-        wait = t0 + rel - time.time()
-        if wait > 0:
-            time.sleep(wait)
-        seq = tx
-        pkt = wire.enc_data(qos, seq, mid, topic, b"synthetic")
-        with lock:
-            # Janela cheia: espera que um ACK liberte uma posição.
-            while (len(pending) >= wire.WINDOW and not dead.is_set()
-                   and time.monotonic() < hard_end):
-                window_open.wait(0.1)
-            if dead.is_set() or len(pending) >= wire.WINDOW:
-                # Não chegou a ser publicada: não entra no registo.
-                print("[publisher %s] sessão perdida ou janela sem ACKs; "
-                      "a parar a publicação" % ident, file=sys.stderr, flush=True)
-                break
-            now = time.monotonic()
-            pending[seq] = {"pkt": pkt, "last": now, "first": now, "retx": 0}
-        tx = wire.seq_next(tx)
-        # Registamos antes do sendto para a publicação nunca aparecer depois
-        # da entrega no log do subscritor (os relógios são guardados em ms).
-        log.write(topic, mid)
-        try:
-            udp.sendto(pkt, broker_data)
-        except OSError as e:
-            # A mensagem já ficou registada e continua pendente, por isso
-            # a thread de retransmissão ainda pode tentar enviá-la.
-            print("[publisher %s] sendto: %r" % (ident, e), file=sys.stderr, flush=True)
+    t0 = time.monotonic()
+    # Prazo absoluto: hora da última publicação de todas as agendas + drain.
+    # Mesmo com uma janela cheia e o broker parado, o publicador termina por
+    # si (secção 5.2).
+    last_rel = max([(count - 1) / rate for _, _, count, rate in flows if count > 0] or [0.0])
+    hard_end = t0 + last_rel + drain
+    workers = [threading.Thread(target=flow_loop, args=(i,) + f, daemon=True)
+               for i, f in enumerate(flows)]
+    for w in workers:
+        w.start()
+    # Cada fluxo termina na sua última publicação ou, no pior caso, em hard_end.
+    for w in workers:
+        w.join()
 
     # drain: no máximo drain segundos a retransmitir depois da última
     # publicação; termina antes se tudo foi confirmado ou se a sessão caiu.

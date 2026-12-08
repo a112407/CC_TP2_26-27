@@ -13,11 +13,6 @@ def seq_next(n):
     return (n + 1) & SEQ_MASK
 
 
-def seq_lt(a, b):
-    d = (b - a) & SEQ_MASK
-    return d != 0 and d < (SEQ_MOD >> 1)
-
-
 T_REG, T_SUB, T_UNSUB, T_HELLO, T_WELCOME, T_ACK, T_BYE, T_RSUB, T_RUNSUB = 1, 2, 3, 4, 5, 6, 7, 8, 9
 ROLE_PUB, ROLE_SUB, ROLE_BROKER = 1, 2, 3
 CTRL_HEAD = 4
@@ -27,12 +22,12 @@ def connect_retry(host, port, source=None, total=15.0):
     # O broker pode ainda não estar à escuta (os três papéis arrancam ao mesmo
     # tempo) ou o OSPF ainda não ter convergido: tenta de novo até ao prazo.
     import socket, time
-    end = time.time() + total
+    end = time.monotonic() + total
     while True:
         try:
             return socket.create_connection((host, port), timeout=2, source_address=source)
         except OSError:
-            if time.time() >= end:
+            if time.monotonic() >= end:
                 raise
             time.sleep(0.2)
 
@@ -44,10 +39,10 @@ def be(value, n):
 def rd(buf, off, n):
     return int.from_bytes(buf[off:off + n], "big")
 
-def enc_frame(mtype, payload=b"", qos=0):
+def enc_frame(mtype, payload=b"", arg=0):
     if len(payload) > MAX_PAYLOAD:
         raise ValueError("payload demasiado grande")
-    return be(len(payload), 2) + be(mtype, 1) + be(qos, 1) + payload
+    return be(len(payload), 2) + be(mtype, 1) + be(arg, 1) + payload
 
 
 class FrameReader:
@@ -86,14 +81,16 @@ def dec_hello(p):
     return p[0], rd(p, 1, 2), p[4:4 + p[3]].decode()
 
 
-def enc_welcome(data_port, session_id):
-    return enc_frame(T_WELCOME, be(data_port, 2) + be(session_id, 4))
+def enc_welcome(data_port):
+    # O WELCOME só transporta o que o cliente precisa: a porta UDP do plano
+    # de dados do broker (secção 5.2). A sessão é a própria ligação TCP.
+    return enc_frame(T_WELCOME, be(data_port, 2))
 
 
 def dec_welcome(p):
-    if len(p) < 6:
+    if len(p) < 2:
         raise ValueError("WELCOME truncado")
-    return rd(p, 0, 2), rd(p, 2, 4)
+    return rd(p, 0, 2)
 
 
 def enc_reg(topic, qos):

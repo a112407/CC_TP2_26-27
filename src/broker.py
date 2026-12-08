@@ -54,10 +54,7 @@ class Broker:
         # Fase 4: vizinhos que a configuração dá (chave peer), sessões já
         # estabelecidas com eles e a tabela de rotas: filtro -> {sessões de
         # vizinhos que o anunciaram}. Só há vizinhos imediatos.
-        self.peer_cfg = []
-        for value, _ in cfg.all("peer"):
-            host, port = value.rsplit(":", 1)
-            self.peer_cfg.append((host, int(port)))
+        self.peer_cfg = cfg.all_addr("peer")
         self.peer_hosts = {h for h, _ in self.peer_cfg}
         self.peers = {}
         self.routes = {}
@@ -118,13 +115,13 @@ class Broker:
                         sock.close()
                     except OSError:
                         pass
-            for st in list(self.subs.values()) + list(self.peers.values()):
+            # Pelo mesmo motivo que na expulsão, só shutdown: as threads de
+            # sessão fecham os seus sockets (e o processo termina já a seguir).
+            with self.lock:
+                conns = [st["conn"] for st in list(self.subs.values()) + list(self.peers.values())]
+            for conn in conns:
                 try:
-                    st["conn"].shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-                try:
-                    st["conn"].close()
+                    conn.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
 
@@ -183,7 +180,9 @@ class Broker:
                 if mtype == wire.T_REG and role == wire.ROLE_PUB:
                     if valid_topic(text) and qos in (1, 2):
                         with self.lock:
-                            self.topics[text] = {"qos": qos, "pub": cid,
+                            # "sid" diz que sessão registou o fluxo, para o
+                            # esquecermos quando essa sessão terminar.
+                            self.topics[text] = {"qos": qos, "pub": cid, "sid": sid,
                                                  "subs": self._resolve(text)}
                         status = 0
                 elif mtype == wire.T_SUB and role == wire.ROLE_SUB:
@@ -219,6 +218,11 @@ class Broker:
                     self._refresh()
                     self.subs.pop(sid, None)
                     self.pubs.pop(sid, None)
+                    # Os fluxos registados por um publicador terminam com a
+                    # sessão dele (sem isto, self.topics só cresce, e um novo
+                    # REG do mesmo tópico herdaria o qos antigo até chegar).
+                    for t in [t for t, i in self.topics.items() if i["sid"] == sid]:
+                        del self.topics[t]
                     # Só limpamos o destino se ainda pertencer a esta sessão:
                     # outra sessão pode já ter o mesmo endereço UDP.
                     owner = self.by_addr.get(udp_addr)
@@ -331,12 +335,11 @@ class Broker:
                 self._forget_dest(udp_addr)
         if st is not None:
             st["outq"].put(None)        # termina a thread de envio do vizinho
+            # Só shutdown: acorda a thread que lê deste socket (recv devolve
+            # EOF) e é ela que o fecha. Fechar aqui, noutra thread, deixava o
+            # descritor ser reutilizado enquanto ela ainda o usava.
             try:
                 st["conn"].shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                st["conn"].close()
             except OSError:
                 pass
 
@@ -406,12 +409,11 @@ class Broker:
         if self.by_addr.get(udp_addr) == sid:
             del self.by_addr[udp_addr]
         self._forget_dest(udp_addr)
+        # Só shutdown: a session() deste subscritor está bloqueada em recv
+        # neste socket; o shutdown acorda-a com EOF e é o finally dela que
+        # fecha o socket (fechar aqui seria um close concorrente com o recv).
         try:
             st["conn"].shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        try:
-            st["conn"].close()
         except OSError:
             pass
 
@@ -439,8 +441,11 @@ class Broker:
         if st is None:
             return out
         def wanted(topic):
-            info = self.topics.get(topic)
-            return info is not None and sid in info["subs"]
+            # Resolve contra a tabela de filtros (já sem o filtro cancelado),
+            # e não contra self.topics: esse só tem os tópicos registados por
+            # REG neste broker, e as publicações vindas de um vizinho não
+            # estão lá (seriam descartadas por qualquer UNSUB).
+            return sid in self._resolve(topic)
 
         addr = st["addr"]
         pending = self.retransmit.get(addr)
@@ -466,54 +471,76 @@ class Broker:
     # Depois do controlo, estas rotinas tratam dos DATA, ACKs e retransmissões.
     def retransmit_loop(self):
         while not self.stop.is_set():
-            now = time.monotonic()
-            due = []
-            with self.lock:
-                for dest, pending in self.retransmit.items():
-                    est = self.est.get(dest)
-                    for tx_seq, state in list(pending.items()):
-                        # RTO do destino, com recuo exponencial por retransmissão.
-                        if now - state["last"] >= est.timeout(state["retx"]):
-                            state["last"] = now
-                            state["retx"] += 1
-                            due.append((dest, state["pkt"]))
-            for dest, pkt in due:
-                try:
-                    self.udp.sendto(pkt, dest)
-                except OSError:
-                    # O pacote continua na fila: a próxima volta tenta outra vez.
-                    pass
+            # Uma exceção inesperada não pode matar a thread em silêncio:
+            # o broker ficaria vivo mas sem retransmitir.
+            try:
+                self._retransmit_once()
+            except Exception as e:
+                self.warn("retransmit_loop: %r" % (e,))
             time.sleep(0.05)
+
+    def _retransmit_once(self):
+        now = time.monotonic()
+        due = []
+        with self.lock:
+            for dest, pending in self.retransmit.items():
+                est = self.est.get(dest)
+                if est is None:
+                    continue
+                for tx_seq, state in list(pending.items()):
+                    # RTO do destino, com recuo exponencial por retransmissão.
+                    if now - state["last"] >= est.timeout(state["retx"]):
+                        state["last"] = now
+                        state["retx"] += 1
+                        due.append((dest, tx_seq, state))
+        for dest, tx_seq, state in due:
+            # Entre a recolha e o envio pode ter chegado o ACK, um UNSUB ou uma
+            # expulsão: só enviamos se o pacote ainda estiver pendente.
+            with self.lock:
+                if self.retransmit.get(dest, {}).get(tx_seq) is not state:
+                    continue
+            try:
+                self.udp.sendto(state["pkt"], dest)
+            except OSError:
+                # O pacote continua na fila: a próxima volta tenta outra vez.
+                pass
 
     def evict_loop(self):
         # Quem deixa de confirmar durante evict_after, tendo algo por receber,
         # é expulso. Vale para subscritores e para vizinhos.
-        last = time.monotonic()
+        self._evict_last = time.monotonic()
         while not self.stop.is_set():
-            now = time.monotonic()
-            changed = False
-            with self.lock:
-                if now - last > 1.0:
-                    # O próprio broker esteve parado (SIGSTOP) ou sem CPU: os
-                    # ACKs que chegaram entretanto ainda estão no socket. Não
-                    # culpamos os destinos por um tempo em que não os ouvimos.
-                    for s in list(self.subs.values()) + list(self.peers.values()):
-                        s["last_seen"] = now
-                last = now
-                expired = [sid for sid, s in self.subs.items()
-                           if s["addr"] in self.retransmit
-                           and now - s["last_seen"] >= self.evict_after]
-                for sid in expired:
-                    self._evict_subscriber(sid)
-                gone = [sid for sid, p in self.peers.items()
-                        if p["addr"] in self.retransmit
-                        and now - p["last_seen"] >= self.evict_after]
-                for sid in gone:
-                    self._drop_peer_locked(sid)
-                changed = bool(expired or gone)
-            if changed:
-                self._sync_peers()
+            # Como no retransmit_loop: uma exceção não pode desligar a expulsão.
+            try:
+                self._evict_once()
+            except Exception as e:
+                self.warn("evict_loop: %r" % (e,))
             time.sleep(0.1)
+
+    def _evict_once(self):
+        now = time.monotonic()
+        changed = False
+        with self.lock:
+            if now - self._evict_last > 1.0:
+                # O próprio broker esteve parado (SIGSTOP) ou sem CPU: os
+                # ACKs que chegaram entretanto ainda estão no socket. Não
+                # culpamos os destinos por um tempo em que não os ouvimos.
+                for s in list(self.subs.values()) + list(self.peers.values()):
+                    s["last_seen"] = now
+            self._evict_last = now
+            expired = [sid for sid, s in self.subs.items()
+                       if s["addr"] in self.retransmit
+                       and now - s["last_seen"] >= self.evict_after]
+            for sid in expired:
+                self._evict_subscriber(sid)
+            gone = [sid for sid, p in self.peers.items()
+                    if p["addr"] in self.retransmit
+                    and now - p["last_seen"] >= self.evict_after]
+            for sid in gone:
+                self._drop_peer_locked(sid)
+            changed = bool(expired or gone)
+        if changed:
+            self._sync_peers()
 
     def on_udp_ack(self, addr, tx_seq):
         out = []
@@ -569,6 +596,12 @@ class Broker:
             st["last_seen"] = time.monotonic()
         # Cada destino tem a sua janela: um subscritor parado só enche a sua
         # e não atrasa os outros.
+        # O backlog não tem limite de propósito. Está limitado na prática por
+        # evict_after: um destino que não confirma nada durante evict_after
+        # é expulso e o seu backlog descartado, por isso nunca guarda mais do
+        # que ~evict_after x (soma dos rate dos fluxos que lhe interessam)
+        # pacotes. Um limite fixo obrigaria a deitar fora publicações (ou a
+        # expulsar) antes de evict_after, o que o enunciado proíbe.
         self.backlog.setdefault(addr, deque()).append((seq, pkt, topic))
         self._fill_window(addr, targets)
 

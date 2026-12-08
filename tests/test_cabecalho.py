@@ -40,7 +40,7 @@ class CabecalhoTruncado(unittest.TestCase):
         self.tcp.sendall(wire.enc_hello(wire.ROLE_PUB, self.udp.getsockname()[1], "teste"))
         m = rdr.read()
         self.assertEqual(m[0], wire.T_WELCOME)
-        self.data = ("127.0.0.1", wire.dec_welcome(m[2])[0])
+        self.data = ("127.0.0.1", wire.dec_welcome(m[2]))
         self.tcp.sendall(wire.enc_reg("north/station7/temperature", 1))
         self.assertEqual(rdr.read()[2][0], 0)
 

@@ -50,20 +50,57 @@ class Config:
         except ValueError:
             raise SystemExit("config %s: '%s' não é um número" % (self.path, key))
 
-    def get_addr(self, key):
-        # Usamos o último ':' para não partir o endereço antes da porta.
+    def _addr(self, key, value):
+        # endereço:porta. Usamos o último ':' para não partir o endereço
+        # antes da porta. A porta tem de ser um inteiro entre 1 e 65535.
         try:
-            host, port = self.get(key).rsplit(":", 1)
-            return host, int(port)
+            host, port = value.rsplit(":", 1)
+            port = int(port)
         except ValueError:
-            raise SystemExit("config %s: '%s' não está no formato endereço:porta" % (self.path, key))
+            host, port = "", 0
+        if not host or not 0 < port < 65536:
+            raise SystemExit("config %s: '%s = %s' não está no formato endereço:porta"
+                             % (self.path, key, value))
+        return host, port
+
+    def get_addr(self, key):
+        return self._addr(key, self.get(key))
 
     def all(self, key):
         # Chaves da Tabela 5: zero ou mais vezes, pela ordem do ficheiro.
         return self.items.get(key, [])
+
+    def all_addr(self, key):
+        # Chave repetida cujo valor é endereço:porta (ex.: peer).
+        return [self._addr(key, value) for value, _ in self.all(key)]
 
     def opt(self, key, opts, name):
         # Opção obrigatória de um valor (ex.: qos= de um publish).
         if name not in opts:
             raise SystemExit("config %s: '%s' sem a opção %s=" % (self.path, key, name))
         return opts[name]
+
+    def opt_int(self, key, opts, name, allowed=None):
+        # Opção inteira; com allowed, só esses valores (ex.: qos em (1, 2)).
+        v = self.opt(key, opts, name)
+        try:
+            n = int(v)
+        except ValueError:
+            raise SystemExit("config %s: '%s' com %s=%s, que não é um inteiro"
+                             % (self.path, key, name, v))
+        if allowed is not None and n not in allowed:
+            raise SystemExit("config %s: '%s' com %s=%s, fora de %s"
+                             % (self.path, key, name, v, sorted(allowed)))
+        return n
+
+    def opt_float(self, key, opts, name, positive=False):
+        v = self.opt(key, opts, name)
+        try:
+            x = float(v)
+        except ValueError:
+            raise SystemExit("config %s: '%s' com %s=%s, que não é um número"
+                             % (self.path, key, name, v))
+        if positive and not x > 0:
+            raise SystemExit("config %s: '%s' com %s=%s, tem de ser > 0"
+                             % (self.path, key, name, v))
+        return x

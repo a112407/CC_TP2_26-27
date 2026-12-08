@@ -89,7 +89,7 @@ def frames(pkts):
 class Client:
     def __init__(self, ip, port):
         self.ip, self.port = ip, port
-        self.id = self.role = self.udp_port = self.data_port = self.session = None
+        self.id = self.role = self.udp_port = self.data_port = None
         self.t_welcome = None
         self.cmds = []                                 # (tipo, texto, t_ack, status)
         self.first_udp = None
@@ -117,8 +117,8 @@ def sessions(path, cport):
             if t == 4 and len(p) >= 4 and len(p) >= 4 + p[3]:
                 c.role, c.udp_port, c.id = p[0], BE(p[1:3]), p[4:4 + p[3]].decode(errors="replace")
         for ts, t, q, p in down:
-            if t == 5 and len(p) >= 6:
-                c.data_port, c.session, c.t_welcome = BE(p[0:2]), BE(p[2:6]), ts
+            if t == 5 and len(p) >= 2:
+                c.data_port, c.t_welcome = BE(p[0:2]), ts
         acks = [(ts, p[0]) for ts, t, q, p in down if t == 6 and p]
         cmds = [(t, p.decode(errors="replace"), q) for ts, t, q, p in up if t in (1, 2, 3)]
         for i, (t, txt, q) in enumerate(cmds):         # cada comando recebe uma resposta, por ordem
