@@ -1,4 +1,4 @@
-import socket, sys, threading, time
+import queue, socket, sys, threading, time
 from collections import deque
 import wire
 from dedup import BoundedSet, DEDUP_WINDOW
@@ -88,9 +88,9 @@ class Broker:
             if me < addr_key(host, port):
                 threading.Thread(target=self.peer_loop, args=(host, port), daemon=True).start()
 
-        deadline = time.time() + self.duration
+        deadline = time.monotonic() + self.duration
         try:
-            while time.time() < deadline:
+            while time.monotonic() < deadline:
                 try:
                     data, addr = self.udp.recvfrom(65535)
                 except socket.timeout:
@@ -163,7 +163,7 @@ class Broker:
             with self.lock:
                 sid = self.next_session
                 self.next_session += 1
-                st = {"addr": udp_addr, "tx": 0, "id": cid, "conn": conn, "last_seen": time.time()}
+                st = {"addr": udp_addr, "tx": 0, "id": cid, "conn": conn, "last_seen": time.monotonic()}
                 (self.subs if role == wire.ROLE_SUB else self.pubs)[sid] = st
                 self.by_addr[udp_addr] = sid
 
@@ -219,10 +219,13 @@ class Broker:
                     self._refresh()
                     self.subs.pop(sid, None)
                     self.pubs.pop(sid, None)
-                    if udp_addr is not None:
-                        self._forget_dest(udp_addr)
-                    if self.by_addr.get(udp_addr) == sid:
+                    # Só limpamos o destino se ainda pertencer a esta sessão:
+                    # outra sessão pode já ter o mesmo endereço UDP.
+                    owner = self.by_addr.get(udp_addr)
+                    if owner == sid:
                         del self.by_addr[udp_addr]
+                    if udp_addr is not None and owner in (None, sid):
+                        self._forget_dest(udp_addr)
                 self._sync_peers()
             try:
                 conn.close()
@@ -270,9 +273,15 @@ class Broker:
         try:
             if send_welcome:
                 conn.sendall(wire.enc_welcome(self.data_port, sid))
+            # Os anúncios para este vizinho saem por uma thread própria: se o
+            # vizinho parar e o TCP encher, só esta thread fica bloqueada, e não
+            # as sessões dos clientes nem a expulsão.
+            outq = queue.Queue()
+            threading.Thread(target=self._peer_sender, args=(conn, outq), daemon=True).start()
             with self.lock:
                 self.peers[sid] = {"addr": udp_addr, "tx": 0, "id": cid, "conn": conn,
-                                   "last_seen": time.time(), "announced": set()}
+                                   "last_seen": time.monotonic(), "announced": set(),
+                                   "outq": outq}
             # Só depois do WELCOME é que podemos enviar anúncios: o primeiro
             # que o outro lado lê tem de ser o WELCOME.
             self._sync_peers()
@@ -313,10 +322,15 @@ class Broker:
             if not self.routes[f]:
                 del self.routes[f]
         if udp_addr is not None:
-            if self.by_addr.get(udp_addr) == sid:
+            # Depois de uma expulsão, o vizinho pode já ter voltado com uma
+            # sessão nova no mesmo endereço: essa não pode perder o seu estado.
+            owner = self.by_addr.get(udp_addr)
+            if owner == sid:
                 del self.by_addr[udp_addr]
-            self._forget_dest(udp_addr)
+            if owner in (None, sid):
+                self._forget_dest(udp_addr)
         if st is not None:
+            st["outq"].put(None)        # termina a thread de envio do vizinho
             try:
                 st["conn"].shutdown(socket.SHUT_RDWR)
             except OSError:
@@ -341,15 +355,26 @@ class Broker:
                             want.add(f)
                     have = p["announced"]
                     for f in sorted(want - have):
-                        out.append((p["conn"], wire.enc_rsub(f)))
+                        out.append((p["outq"], wire.enc_rsub(f)))
                     for f in sorted(have - want):
-                        out.append((p["conn"], wire.enc_runsub(f)))
+                        out.append((p["outq"], wire.enc_runsub(f)))
                     p["announced"] = want
-            for conn, frame in out:
-                try:
-                    conn.sendall(frame)
-                except OSError:
-                    pass
+            # Ainda dentro do ctl_lock: a ordem RSUB/RUNSUB por vizinho mantém-se.
+            # put() não bloqueia (fila sem limite).
+            for q, frame in out:
+                q.put(frame)
+
+    def _peer_sender(self, conn, outq):
+        # Uma por vizinho: envia os anúncios pela ordem em que foram postos na
+        # fila. None, ou um erro de envio, termina a thread.
+        while True:
+            frame = outq.get()
+            if frame is None:
+                return
+            try:
+                conn.sendall(frame)
+            except OSError:
+                return
 
     def _drop(self, flt, sid):
         # Este método é chamado com self.lock já adquirido.
@@ -441,7 +466,7 @@ class Broker:
     # Depois do controlo, estas rotinas tratam dos DATA, ACKs e retransmissões.
     def retransmit_loop(self):
         while not self.stop.is_set():
-            now = time.time()
+            now = time.monotonic()
             due = []
             with self.lock:
                 for dest, pending in self.retransmit.items():
@@ -463,10 +488,18 @@ class Broker:
     def evict_loop(self):
         # Quem deixa de confirmar durante evict_after, tendo algo por receber,
         # é expulso. Vale para subscritores e para vizinhos.
+        last = time.monotonic()
         while not self.stop.is_set():
-            now = time.time()
+            now = time.monotonic()
             changed = False
             with self.lock:
+                if now - last > 1.0:
+                    # O próprio broker esteve parado (SIGSTOP) ou sem CPU: os
+                    # ACKs que chegaram entretanto ainda estão no socket. Não
+                    # culpamos os destinos por um tempo em que não os ouvimos.
+                    for s in list(self.subs.values()) + list(self.peers.values()):
+                        s["last_seen"] = now
+                last = now
                 expired = [sid for sid, s in self.subs.items()
                            if s["addr"] in self.retransmit
                            and now - s["last_seen"] >= self.evict_after]
@@ -488,14 +521,14 @@ class Broker:
             sid = self.by_addr.get(addr)
             st = self.subs.get(sid) or self.peers.get(sid)
             if st is not None:
-                st["last_seen"] = time.time()
+                st["last_seen"] = time.monotonic()
             pending = self.retransmit.get(addr)
             if pending is None:
                 return
             state = pending.pop(tx_seq, None)
             # Karn: só um pacote nunca retransmitido dá uma amostra de RTT.
             if state is not None and state["retx"] == 0 and addr in self.est:
-                self.est[addr].sample(time.time() - state["first"])
+                self.est[addr].sample(time.monotonic() - state["first"])
             # Abriu espaço na janela: seguem os que estavam à espera.
             self._fill_window(addr, out)
             if not pending:
@@ -515,7 +548,7 @@ class Broker:
         pending = self.retransmit.setdefault(addr, {})
         while queue and len(pending) < wire.WINDOW:
             seq, pkt, topic = queue.popleft()
-            now = time.time()
+            now = time.monotonic()
             pending[seq] = {"pkt": pkt, "last": now, "first": now, "retx": 0, "topic": topic}
             targets.append((addr, pkt))
         if not queue:
@@ -533,7 +566,7 @@ class Broker:
         if not pending:
             # O prazo de expulsão conta a partir do momento em que passa a
             # haver algo por entregar a este destino.
-            st["last_seen"] = time.time()
+            st["last_seen"] = time.monotonic()
         # Cada destino tem a sua janela: um subscritor parado só enche a sua
         # e não atrasa os outros.
         self.backlog.setdefault(addr, deque()).append((seq, pkt, topic))
@@ -560,13 +593,12 @@ class Broker:
                 subs = self._resolve(topic)
             else:
                 return
-            st["last_seen"] = time.time()
+            st["last_seen"] = time.monotonic()
 
             # O ACK a quem enviou é tratado mesmo quando o DATA é repetido.
-            # Um DATA repetido não é encaminhado outra vez, em qos=1 nem em
-            # qos=2: a diferença G1/G2 está no subscritor, que só em G2
-            # mantém a tabela de duplicados.
-            duplicate = qos_flow is not None and self._is_duplicate(st, tx_seq)
+            # Só G2 consulta a tabela de duplicados (secção 4): em G1 uma
+            # publicação retransmitida segue as vezes que chegar.
+            duplicate = qos_flow == 2 and self._is_duplicate(st, tx_seq)
             targets = []
             if qos_flow is not None and not duplicate:
                 # Subscritores deste broker.

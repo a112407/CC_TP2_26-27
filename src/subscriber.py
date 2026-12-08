@@ -5,18 +5,40 @@ from logutil import DeliveryLog
 
 
 def run_subscriber(cfg, ident):
+    # "at" conta a partir do arranque do processo (Tabela 5).
     t_start = time.time()
     host, port = cfg.get_addr("broker_control")
     log = DeliveryLog(cfg.get("log"), ident)
     duration = cfg.get_float("duration")
+    t_end = t_start + duration
+
+    subs0 = [(flt, int(cfg.opt("subscribe", o, "qos"))) for flt, o in cfg.all("subscribe")]
+    # As ações são guardadas e ordenadas porque podem aparecer fora de ordem
+    # no ficheiro de configuração.
+    actions = []
+    for at, o in cfg.all("at"):
+        try:
+            when = float(at)
+        except ValueError:
+            raise SystemExit("config: 'at = %s' não começa por um número" % at)
+        if "subscribe" in o:
+            actions.append((when, "sub", o["subscribe"], int(cfg.opt("at", o, "qos"))))
+        elif "unsubscribe" in o:
+            actions.append((when, "unsub", o["unsubscribe"], 0))
+        else:
+            raise SystemExit("config: 'at = %s' sem subscribe= nem unsubscribe=" % at)
+    actions.sort()
 
     udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     udp.bind(("0.0.0.0", 0))
-    tcp = wire.connect_retry(host, port)
-    tcp.settimeout(10.0)
+    tcp = wire.connect_retry(host, port, total=max(0.5, min(15.0, t_end - time.time())))
+    tcp.settimeout(wire.HANDSHAKE_TIMEOUT)
     rdr = wire.FrameReader(tcp)
-    tcp.sendall(wire.enc_hello(wire.ROLE_SUB, udp.getsockname()[1], ident))
-    m = rdr.read()
+    try:
+        tcp.sendall(wire.enc_hello(wire.ROLE_SUB, udp.getsockname()[1], ident))
+        m = rdr.read()
+    except OSError:
+        m = None
     if m is None or m[0] != wire.T_WELCOME:
         raise SystemExit("sessão recusada")
     data_port, _ = wire.dec_welcome(m[2])
@@ -34,6 +56,8 @@ def run_subscriber(cfg, ident):
             try:
                 data, _ = udp.recvfrom(65535)
             except socket.timeout:
+                continue
+            except OSError:
                 continue
             d = wire.dec_data(data)
             if d is None:
@@ -58,57 +82,53 @@ def run_subscriber(cfg, ident):
     session_ok = True
 
     def control(frame, what):
-        # Cada comando TCP espera um ACK. Depois de a sessão cair, não vale a
-        # pena continuar a enviar comandos, mas ainda podemos receber UDP.
+        # Cada comando TCP espera um ACK, mas nunca para lá do fim da duração.
+        # Depois de a sessão cair, não vale a pena continuar a enviar comandos.
         nonlocal session_ok
         if not session_ok:
             return False
+        left = t_end - time.time()
+        if left <= 0:
+            return False
         try:
+            tcp.settimeout(min(wire.HANDSHAKE_TIMEOUT, left))
             tcp.sendall(frame)
             r = rdr.read()
         except OSError:
             r = None
         if r is None:
             session_ok = False
-            print("[subscriber %s] sessão fechada pelo broker (%s)" % (ident, what),
+            print("[subscriber %s] sessão fechada ou sem resposta do broker (%s)" % (ident, what),
                   file=sys.stderr, flush=True)
             return False
-        if r[0] != wire.T_ACK or r[2][0] != 0:
+        if r[0] != wire.T_ACK or not r[2] or r[2][0] != 0:
             print("[subscriber %s] recusado: %s" % (ident, what), file=sys.stderr, flush=True)
             return False
         return True
 
-    def subscribe(flt, qos):
+    for flt, qos in subs0:
         control(wire.enc_sub(flt, qos), "subscribe " + flt)
 
-    def unsubscribe(flt):
-        control(wire.enc_unsub(flt), "unsubscribe " + flt)
-
-    for flt, o in cfg.all("subscribe"):
-        subscribe(flt, int(o["qos"]))
-
-    # As ações são guardadas e ordenadas porque podem aparecer fora de ordem
-    # no ficheiro de configuração.
-    actions = []
-    for at, o in cfg.all("at"):
-        if "subscribe" in o:
-            actions.append((float(at), "sub", o["subscribe"], int(o["qos"])))
-        elif "unsubscribe" in o:
-            actions.append((float(at), "unsub", o["unsubscribe"], 0))
-    actions.sort()
     for at, kind, flt, qos in actions:
-        wait = t_start + at - time.time()
+        when = t_start + at
+        if when >= t_end:
+            break                      # ação depois do fim: não se executa
+        wait = when - time.time()
         if wait > 0:
             time.sleep(wait)
-        subscribe(flt, qos) if kind == "sub" else unsubscribe(flt)
+        if kind == "sub":
+            control(wire.enc_sub(flt, qos), "subscribe " + flt)
+        else:
+            control(wire.enc_unsub(flt), "unsubscribe " + flt)
 
     # Mantemos o processo vivo até à duração configurada para continuar
     # a receber mensagens que possam chegar entretanto.
-    rest = t_start + duration - time.time()
+    rest = t_end - time.time()
     if rest > 0:
         time.sleep(rest)
     stop.set()
     try:
+        tcp.settimeout(0.5)
         tcp.sendall(wire.enc_frame(wire.T_BYE))
     except OSError:
         pass
