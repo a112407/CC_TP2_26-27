@@ -81,6 +81,8 @@ def run_publisher(cfg, ident):
                 # Karn: só pacotes nunca retransmitidos dão amostras de RTT.
                 if st is not None and st["retx"] == 0:
                     est.sample(time.monotonic() - st["first"])
+                elif st is not None:
+                    est.keep_backoff(st["retx"])
                 if st is not None:
                     inflight[st["flow"]] -= 1
                     # Cada fluxo espera pela sua janela: acordamos todos e

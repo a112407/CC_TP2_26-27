@@ -1,4 +1,4 @@
-import queue, socket, sys, threading, time
+import socket, sys, threading, time
 from collections import deque
 import wire
 from dedup import BoundedSet, DEDUP_WINDOW
@@ -51,17 +51,11 @@ class Broker:
         self.backlog = {}      # addr -> deque de (tx_seq, pkt, topic)
         self.est = {}          # addr -> RttEstimator
 
-        # Fase 4: vizinhos que a configuração dá (chave peer), sessões já
-        # estabelecidas com eles e a tabela de rotas: filtro -> {sessões de
-        # vizinhos que o anunciaram}. Só há vizinhos imediatos.
+        # Fase 4: vizinhos que a configuração dá (chave peer) e sessões já
+        # estabelecidas com eles. Só há vizinhos imediatos.
         self.peer_cfg = cfg.all_addr("peer")
         self.peer_hosts = {h for h, _ in self.peer_cfg}
         self.peers = {}
-        self.routes = {}
-
-        # Serializa o envio dos anúncios, para um RSUB e o RUNSUB seguinte
-        # nunca trocarem de ordem. Ordem dos locks: ctl_lock -> lock.
-        self.ctl_lock = threading.Lock()
 
     def warn(self, msg):
         print("[broker %s] %s" % (self.ident, msg), file=sys.stderr, flush=True)
@@ -191,8 +185,6 @@ class Broker:
                             self.table.setdefault(text, {})[sid] = qos
                             self._refresh(text)
                         status = 0
-                        # Os vizinhos ficam a saber do novo interesse.
-                        self._sync_peers()
                 elif mtype == wire.T_UNSUB and role == wire.ROLE_SUB:
                     with self.lock:
                         self._drop(text, sid)
@@ -205,7 +197,6 @@ class Broker:
                             except OSError:
                                 pass
                     status = 0
-                    self._sync_peers()
                 conn.sendall(wire.enc_ack(status))
         except (OSError, IndexError, ValueError):
             pass
@@ -231,7 +222,6 @@ class Broker:
                         del self.by_addr[udp_addr]
                     if udp_addr is not None and owner in (None, sid):
                         self._forget_dest(udp_addr)
-                self._sync_peers()
             try:
                 conn.close()
             except OSError:
@@ -266,9 +256,9 @@ class Broker:
             self.stop.wait(0.5)
 
     def _run_peer(self, conn, rdr, udp_addr, cid, send_welcome):
-        # Parte comum às duas pontas da sessão. Depois do HELLO/WELCOME o
-        # vizinho fica a saber a porta de dados do outro, e daí em diante só
-        # trocam RSUB/RUNSUB pelo TCP (sem ACK: o TCP já é fiável).
+        # Parte comum às duas pontas da sessão. Depois do HELLO/WELCOME cada
+        # vizinho sabe a porta de dados do outro; a ligação TCP fica aberta só
+        # para se notar quando a sessão termina.
         with self.lock:
             if udp_addr in self.by_addr:
                 return                      # já há uma sessão com este vizinho
@@ -278,54 +268,25 @@ class Broker:
         try:
             if send_welcome:
                 conn.sendall(wire.enc_welcome(self.data_port))
-            # Os anúncios para este vizinho saem por uma thread própria: se o
-            # vizinho parar e o TCP encher, só esta thread fica bloqueada, e não
-            # as sessões dos clientes nem a expulsão.
-            outq = queue.Queue()
-            threading.Thread(target=self._peer_sender, args=(conn, outq), daemon=True).start()
             with self.lock:
                 self.peers[sid] = {"addr": udp_addr, "tx": 0, "id": cid, "conn": conn,
-                                   "last_seen": time.monotonic(), "announced": set(),
-                                   "outq": outq}
-            # Só depois do WELCOME é que podemos enviar anúncios: o primeiro
-            # que o outro lado lê tem de ser o WELCOME.
-            self._sync_peers()
+                                   "last_seen": time.monotonic()}
             while True:
                 m = rdr.read()
                 if m is None or m[0] == wire.T_BYE:
                     break
-                mtype, _, payload = m
-                text = payload.decode(errors="replace")
-                if mtype == wire.T_RSUB and valid_filter(text):
-                    with self.lock:
-                        self.routes.setdefault(text, set()).add(sid)
-                    self._sync_peers()
-                elif mtype == wire.T_RUNSUB:
-                    with self.lock:
-                        owners = self.routes.get(text)
-                        if owners is not None:
-                            owners.discard(sid)
-                            if not owners:
-                                del self.routes[text]
-                    self._sync_peers()
         except (OSError, IndexError, ValueError):
             pass
         finally:
             with self.lock:
                 self._drop_peer_locked(sid, udp_addr)
-            # Os outros vizinhos ficam a saber que as rotas deste desapareceram.
-            self._sync_peers()
 
     def _drop_peer_locked(self, sid, udp_addr=None):
-        # Chamado com self.lock. Esquece o vizinho, as rotas que ele anunciou
-        # e os pacotes que tínhamos por lhe entregar.
+        # Chamado com self.lock. Esquece o vizinho e os pacotes que tínhamos
+        # por lhe entregar.
         st = self.peers.pop(sid, None)
         if st is not None:
             udp_addr = st["addr"]
-        for f in list(self.routes):
-            self.routes[f].discard(sid)
-            if not self.routes[f]:
-                del self.routes[f]
         if udp_addr is not None:
             # Depois de uma expulsão, o vizinho pode já ter voltado com uma
             # sessão nova no mesmo endereço: essa não pode perder o seu estado.
@@ -335,7 +296,6 @@ class Broker:
             if owner in (None, sid):
                 self._forget_dest(udp_addr)
         if st is not None:
-            st["outq"].put(None)        # termina a thread de envio do vizinho
             # Só shutdown: acorda a thread que lê deste socket (recv devolve
             # EOF) e é ela que o fecha. Fechar aqui, noutra thread, deixava o
             # descritor ser reutilizado enquanto ela ainda o usava.
@@ -343,42 +303,6 @@ class Broker:
                 st["conn"].shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-
-    def _sync_peers(self):
-        # Para cada vizinho P, o conjunto que lhe devemos anunciar é: os
-        # filtros dos nossos subscritores e os filtros que outros vizinhos
-        # (que não P) nos anunciaram. É o split horizon aplicado às
-        # subscrições. Enviamos só a diferença para o que já anunciámos.
-        with self.ctl_lock:
-            out = []
-            with self.lock:
-                for psid, p in self.peers.items():
-                    want = set(self.table)
-                    for f, owners in self.routes.items():
-                        if owners - {psid}:
-                            want.add(f)
-                    have = p["announced"]
-                    for f in sorted(want - have):
-                        out.append((p["outq"], wire.enc_rsub(f)))
-                    for f in sorted(have - want):
-                        out.append((p["outq"], wire.enc_runsub(f)))
-                    p["announced"] = want
-            # Ainda dentro do ctl_lock: a ordem RSUB/RUNSUB por vizinho mantém-se.
-            # put() não bloqueia (fila sem limite).
-            for q, frame in out:
-                q.put(frame)
-
-    def _peer_sender(self, conn, outq):
-        # Uma por vizinho: envia os anúncios pela ordem em que foram postos na
-        # fila. None, ou um erro de envio, termina a thread.
-        while True:
-            frame = outq.get()
-            if frame is None:
-                return
-            try:
-                conn.sendall(frame)
-            except OSError:
-                return
 
     def _drop(self, flt, sid):
         # Este método é chamado com self.lock já adquirido.
@@ -522,7 +446,6 @@ class Broker:
 
     def _evict_once(self):
         now = time.monotonic()
-        changed = False
         with self.lock:
             if now - self._evict_last > 1.0:
                 # O próprio broker esteve parado (SIGSTOP) ou sem CPU: os
@@ -541,9 +464,6 @@ class Broker:
                     and now - p["last_seen"] >= self.evict_after]
             for sid in gone:
                 self._drop_peer_locked(sid)
-            changed = bool(expired or gone)
-        if changed:
-            self._sync_peers()
 
     def on_udp_ack(self, addr, tx_seq):
         out = []
@@ -559,6 +479,8 @@ class Broker:
             # Karn: só um pacote nunca retransmitido dá uma amostra de RTT.
             if state is not None and state["retx"] == 0 and addr in self.est:
                 self.est[addr].sample(time.monotonic() - state["first"])
+            elif state is not None and addr in self.est:
+                self.est[addr].keep_backoff(state["retx"])
             # Abriu espaço na janela: seguem os que estavam à espera.
             self._fill_window(addr, out)
             if not pending:
@@ -645,15 +567,10 @@ class Broker:
                     if s is None:
                         continue
                     self._enqueue(s, min(q, qos_flow), msg_id, topic, content, targets)
-                # Vizinhos com interesse: uma cópia por vizinho, e nunca de
-                # volta para aquele de onde a publicação veio (split horizon).
-                vizinhos = set()
-                for f in candidate_filters(topic):
-                    vizinhos |= self.routes.get(f, set())
-                vizinhos.discard(sid_src)
-                for pid in vizinhos:
-                    p = self.peers.get(pid)
-                    if p is not None:
+                # Flooding: a publicação segue para todos os vizinhos, exceto
+                # aquele de onde veio (split horizon).
+                for pid, p in self.peers.items():
+                    if pid != sid_src:
                         self._enqueue(p, qos_flow, msg_id, topic, content, targets)
             # Ainda com o lock: um UNSUB ou uma expulsão não se mete entre a
             # decisão de entregar e o envio (o sendto UDP não bloqueia).

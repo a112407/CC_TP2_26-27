@@ -131,8 +131,8 @@ class TesteFase4(unittest.TestCase):
         self.assertTrue(depois <= got, "faltam publicações depois da subscrição")
         self.assertEqual(len(ler(r.log("s4"))), len(got), "s4 com repetidos")
 
-    # --- custo por ligação: só segue o que alguém subscreveu -----------------
-    def test_custo_por_ligacao_sem_flooding(self):
+    # --- custo por ligação: com flooding, tudo passa em todas as ligações -----
+    def test_custo_por_ligacao_flooding(self):
         r = self.r
         r.brokers(duration=16, count=True)
         time.sleep(1.0)
@@ -148,12 +148,14 @@ class TesteFase4(unittest.TestCase):
         l12 = r.datagramas("b1", "b2")
         l23 = r.datagramas("b2", "b3")
         print("\n  DATA b1->b2: %d, b2->b3: %d (publicadas: 80, subscritas: 40)" % (l12, l23))
-        # com flooding seriam 80 em cada ligação
-        self.assertTrue(40 <= l12 <= 44, l12)
-        self.assertTrue(40 <= l23 <= 44, l23)
+        # seguem as 80, mesmo as 40 que ninguém subscreveu; nada volta para trás
+        self.assertTrue(80 <= l12 <= 84, l12)
+        self.assertTrue(80 <= l23 <= 84, l23)
+        self.assertEqual(r.datagramas("b2", "b1"), 0)
+        self.assertEqual(r.datagramas("b3", "b2"), 0)
 
-    # --- um cancelamento no fim da linha chega ao primeiro broker -------------
-    def test_cancelamento_propaga_ate_ao_publicador(self):
+    # --- depois de um cancelamento, o subscritor deixa de receber -------------
+    def test_cancelamento_num_broker_distante(self):
         r = self.r
         r.brokers(duration=18, count=True)
         time.sleep(1.0)
@@ -173,8 +175,8 @@ class TesteFase4(unittest.TestCase):
         print("\n  entregues: %d de 80; DATA b1->b2: %d" % (entregues, l12))
         self.assertGreater(entregues, 5)
         self.assertLess(entregues, 70)
-        # se o RUNSUB não chegasse ao b1, ele continuava a enviar as 80 ao b2
-        self.assertLessEqual(l12, entregues + 4)
+        # com flooding, os brokers continuam a trocar as 80
+        self.assertTrue(80 <= l12 <= 84, l12)
 
     # --- G1 e G2 através de três brokers com perda de pacotes -----------------
     def test_tres_brokers_com_perda(self):

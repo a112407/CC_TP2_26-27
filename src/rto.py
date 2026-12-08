@@ -16,6 +16,10 @@ class RttEstimator:
             self.srtt = 0.875 * self.srtt + 0.125 * r
         self.rto = min(self.hi, max(self.lo, self.srtt + 4 * self.dev))
 
+    def keep_backoff(self, retx):
+        # Se foi preciso reenviar, mantemos a espera maior até nova medição.
+        self.rto = max(self.rto, self.timeout(retx))
+
     def timeout(self, retx):
         # Recuo exponencial: cada retransmissão do mesmo pacote duplica o prazo.
         return min(self.hi, self.rto * (2 ** min(retx, 4)))
