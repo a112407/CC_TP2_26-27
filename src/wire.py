@@ -1,3 +1,4 @@
+import socket, time
 SEQ_MOD = 1 << 32
 SEQ_MASK = SEQ_MOD - 1
 
@@ -21,7 +22,6 @@ MAX_PAYLOAD = 65535
 def connect_retry(host, port, source=None, total=15.0):
     # O broker pode ainda não estar à escuta (os três papéis arrancam ao mesmo
     # tempo) ou o OSPF ainda não ter convergido: tenta de novo até ao prazo.
-    import socket, time
     end = time.monotonic() + total
     while True:
         try:

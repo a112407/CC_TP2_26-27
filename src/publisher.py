@@ -129,6 +129,15 @@ def run_publisher(cfg, ident):
         t.start()
     threading.Thread(target=tcp_watch, daemon=True).start()
 
+    # start_after conta a partir da sessão estabelecida (Tabela 4).
+    time.sleep(start_after)
+    t0 = time.monotonic()      # instante de referência para o ritmo (rate) dos fluxos
+    last_pub = [t0]            # instante da última publicação: o drain conta a partir daqui
+    last_ack[0] = t0
+    # Com a janela cheia, só desistimos se o broker não confirmar nada durante
+    # este tempo: um broker parado não pode prender o publicador.
+    stall = max(drain, 5.0)
+
     def flow_loop(i, topic, qos, count, rate):
         # Uma thread por fluxo: cada fluxo segue o seu próprio ritmo (rate)
         # e a sua própria janela, sem esperar pelos outros.
@@ -157,7 +166,7 @@ def run_publisher(cfg, ident):
             # Registamos antes do sendto para a publicação nunca aparecer depois
             # da entrega no log do subscritor (os relógios são guardados em ms).
             log.write(topic, mid)
-            last_pub[0]= time.monotonic()
+            last_pub[0] = time.monotonic()
             try:
                 udp.sendto(pkt, broker_data)
             except OSError as e:
@@ -165,19 +174,12 @@ def run_publisher(cfg, ident):
                 # a thread de retransmissão ainda pode tentar enviá-la.
                 print("[publisher %s] sendto: %r" % (ident, e), file=sys.stderr, flush=True)
 
-    # start_after conta a partir da sessão estabelecida (Tabela 4).
-    time.sleep(start_after)
-    t0 = time.monotonic()
-    last_pub = [t0]
-    last_ack[0] = t0
-    # Com a janela cheia, só desistimos se o broker não confirmar nada durante
-    # este tempo: um broker parado não pode prender o publicador.
-    stall = max(drain, 5.0)
     workers = [threading.Thread(target=flow_loop, args=(i,) + f, daemon=True)
                for i, f in enumerate(flows)]
     for w in workers:
         w.start()
-    # Cada fluxo termina na sua última publicação ou, no pior caso, em hard_end.
+    # Cada fluxo termina na sua última publicação, ou antes, se a sessão cair
+    # ou se a janela ficar cheia durante stall segundos sem nenhum ACK.
     for w in workers:
         w.join()
 

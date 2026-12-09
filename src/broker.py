@@ -186,17 +186,19 @@ class Broker:
                             self._refresh(text)
                         status = 0
                 elif mtype == wire.T_UNSUB and role == wire.ROLE_SUB:
-                    with self.lock:
-                        self._drop(text, sid)
-                        self._refresh(text)
-                        out = self._purge_pending(sid)
-                        # Com o lock, como nos outros envios.
-                        for dest, pkt in out:
-                            try:
-                                self.udp.sendto(pkt, dest)
-                            except OSError:
-                                pass
-                    status = 0
+                    # Como no SUB: um filtro inválido é recusado (status 1).
+                    if valid_filter(text):
+                        with self.lock:
+                            self._drop(text, sid)
+                            self._refresh(text)
+                            out = self._purge_pending(sid)
+                            # Com o lock, como nos outros envios.
+                            for dest, pkt in out:
+                                try:
+                                    self.udp.sendto(pkt, dest)
+                                except OSError:
+                                    pass
+                        status = 0
                 conn.sendall(wire.enc_ack(status))
         except (OSError, IndexError, ValueError):
             pass

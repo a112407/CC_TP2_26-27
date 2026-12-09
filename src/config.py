@@ -1,5 +1,7 @@
 class Config: 
-    # comentário, e o valor é um primeiro termo seguido de opções nome=valor.
+    # Lê o ficheiro de configuração (secção 5.2): cada linha é "chave = valor",
+    # '#' inicia um comentário até ao fim da linha, e o valor é um primeiro
+    # termo seguido de opções nome=valor.
     # O sistema não tem valores por omissão: uma chave em falta é um erro.
     def __init__(self, path):
         self.path = path
