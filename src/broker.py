@@ -436,7 +436,7 @@ class Broker:
 
     def evict_loop(self):
         # Quem deixa de confirmar durante evict_after, tendo algo por receber,
-        # é expulso. Vale para subscritores e para vizinhos.
+        # é expulso. Só vale para subscritores: um vizinho só cai quando o TCP cai.
         self._evict_last = time.monotonic()
         while not self.stop.is_set():
             # Como no retransmit_loop: uma exceção não pode desligar a expulsão.
