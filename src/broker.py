@@ -461,11 +461,7 @@ class Broker:
                        and now - s["last_seen"] >= self.evict_after]
             for sid in expired:
                 self._evict_subscriber(sid)
-            gone = [sid for sid, p in self.peers.items()
-                    if p["addr"] in self.retransmit
-                    and now - p["last_seen"] >= self.evict_after]
-            for sid in gone:
-                self._drop_peer_locked(sid)
+            
 
     def on_udp_ack(self, addr, tx_seq):
         out = []

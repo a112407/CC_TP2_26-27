@@ -31,7 +31,7 @@ def run_subscriber(cfg, ident):
             actions.append((when, "unsub", o["unsubscribe"], 0))
         else:
             raise SystemExit("config: 'at = %s' sem subscribe= nem unsubscribe=" % at)
-    actions.sort()
+    actions.sort(key=lambda a: a[0])
 
     tcp = wire.connect_retry(host, port, total=max(0.5, min(15.0, t_end - time.monotonic())))
     # O broker identifica-nos pelo IP de origem do TCP e pela porta UDP do
