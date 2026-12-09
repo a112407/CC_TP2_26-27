@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-import ast, os, re, signal, socket, subprocess, sys, tempfile, time
+import ast, os, re, signal, subprocess, sys, tempfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "src")
@@ -16,9 +16,7 @@ def check(name, ok, detail=""):
     print("  [%s] %s%s" % ("PASS" if ok else "FAIL", name, (": " + detail) if detail else ""))
 
 
-def free_port():
-    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close()
-    return p
+from comum import free_port
 
 
 def estatico():

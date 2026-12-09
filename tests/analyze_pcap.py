@@ -2,7 +2,7 @@
 
 import argparse, collections, struct, sys
 
-CTRL = {1: "REG", 2: "SUB", 3: "UNSUB", 4: "HELLO", 5: "WELCOME", 6: "ACK", 7: "BYE", 8: "RSUB", 9: "RUNSUB"}
+CTRL = {1: "REG", 2: "SUB", 3: "UNSUB", 4: "HELLO", 5: "WELCOME", 6: "ACK", 7: "BYE"}
 ROLE = {1: "publicador", 2: "subscritor", 3: "broker"}
 BE = lambda b: int.from_bytes(b, "big")
 

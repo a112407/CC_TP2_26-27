@@ -1,36 +1,64 @@
 #!/usr/bin/env python3
-# Testa o que o broker faz com cabeçalhos EventCast truncados ou inválidos.
-# Abre uma sessão SubControl como publicador, regista um tópico e envia, do
-# socket UDP anunciado no HELLO, vários datagramas mal formados: nenhum pode
-# ser confirmado. No fim envia um DATA válido, que tem de ser confirmado
-# (prova que o teste está bem montado).
-#   python3 -m unittest tests/test_cabecalho.py -v
-import os, socket, subprocess, sys, tempfile, time, unittest
-from pathlib import Path
+# Cabeçalho do EventCast: números de sequência (volta dos 32 bits), tabela de
+# duplicados e o que o broker faz com cabeçalhos truncados ou inválidos.
+#   python3 -m unittest tests.test_protocolo -v
+import os, socket, subprocess, tempfile, unittest
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "src"))
+from comum import RUN, free_port
 import wire
+from dedup import BoundedSet
 
 
-def free_port():
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    p = s.getsockname()[1]
-    s.close()
-    return p
+class NumerosDeSequencia(unittest.TestCase):
+
+    def test_seq_next_comeca_em_zero_e_da_a_volta(self):
+        self.assertEqual(wire.seq_next(0), 1)
+        self.assertEqual(wire.seq_next(1), 2)
+        self.assertEqual(wire.seq_next(2**32 - 1), 0)
+
+    def test_volta_do_contador_sem_falsos_duplicados(self):
+        # Sequências a atravessar 2**32 -> 0, geradas pelo próprio seq_next.
+        s, seq = BoundedSet(100), 2**32 - 150
+        for _ in range(300):
+            self.assertTrue(s.add_new(seq))
+            seq = wire.seq_next(seq)
+
+
+class TabelaDeDuplicados(unittest.TestCase):
+
+    def test_detecta_duplicado(self):
+        s = BoundedSet(10)
+        self.assertTrue(s.add_new(5))
+        self.assertFalse(s.add_new(5))
+
+    def test_memoria_limitada(self):
+        s = BoundedSet(100)
+        for k in range(10_000):
+            s.add_new(k)
+        self.assertEqual(len(s), 100)
+        self.assertEqual(len(s.order), 100)
+
+    def test_recorda_os_recentes_esquece_os_antigos(self):
+        s = BoundedSet(100)
+        for k in range(1000):
+            s.add_new(k)
+        self.assertFalse(s.add_new(999))
+        self.assertTrue(s.add_new(0))
 
 
 class CabecalhoTruncado(unittest.TestCase):
+    # Abre uma sessão SubControl como publicador, regista um tópico e envia, do
+    # socket UDP anunciado no HELLO, datagramas mal formados: nenhum pode ser
+    # confirmado. No fim, um DATA válido tem de o ser (o teste está bem montado).
 
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="cc_cab_")
+        tmp = tempfile.mkdtemp(prefix="cc_cab_")
         cport, dport = free_port(), free_port()
-        conf = os.path.join(self.tmp, "broker.conf")
+        conf = os.path.join(tmp, "broker.conf")
         with open(conf, "w") as f:
             f.write("bind = 127.0.0.1\ncontrol_port = %d\ndata_port = %d\n"
                     "duration = 10\nevict_after = 5\n" % (cport, dport))
-        self.broker = subprocess.Popen([str(ROOT / "run.sh"), "broker", "--id", "b1", "--config", conf],
+        self.broker = subprocess.Popen([RUN, "broker", "--id", "b1", "--config", conf],
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.udp.bind(("127.0.0.1", 0))
@@ -74,7 +102,6 @@ class CabecalhoTruncado(unittest.TestCase):
         for nome, d in casos.items():
             with self.subTest(nome):
                 self.assertIsNone(self.ack_para(d), "o broker confirmou: " + nome)
-        # Controlo: um DATA válido é confirmado com o seu tx_seq.
         self.assertEqual(self.ack_para(valido), 7)
 
 
