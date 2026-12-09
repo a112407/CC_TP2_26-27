@@ -56,6 +56,8 @@ def run_publisher(cfg, ident):
     # pelos fluxos; o msg_id é por fluxo e viaja inalterado até ao subscritor.
     tx = [0]
     stop = threading.Event()
+    # Instante do último ACK: diz se o broker continua a responder.
+    last_ack = [time.monotonic()]
     # Sessão perdida: o broker fechou o TCP (terminou, foi morto, expulsou-nos).
     # A partir daí não vale a pena esperar por ACKs.
     dead = threading.Event()
@@ -81,10 +83,9 @@ def run_publisher(cfg, ident):
                 # Karn: só pacotes nunca retransmitidos dão amostras de RTT.
                 if st is not None and st["retx"] == 0:
                     est.sample(time.monotonic() - st["first"])
-                elif st is not None:
-                    est.keep_backoff(st["retx"])
                 if st is not None:
                     inflight[st["flow"]] -= 1
+                    last_ack[0] = time.monotonic()
                     # Cada fluxo espera pela sua janela: acordamos todos e
                     # cada um volta a verificar a sua.
                     window_open.notify_all()
@@ -140,7 +141,7 @@ def run_publisher(cfg, ident):
             with lock:
                 # Janela deste fluxo cheia: espera que um ACK liberte uma posição.
                 while (inflight[i] >= wire.WINDOW and not dead.is_set()
-                       and time.monotonic() < hard_end):
+                       and time.monotonic() - last_ack[0] < stall):
                     window_open.wait(0.1)
                 if dead.is_set() or inflight[i] >= wire.WINDOW:
                     # Não chegou a ser publicada: não entra no registo.
@@ -168,11 +169,10 @@ def run_publisher(cfg, ident):
     time.sleep(start_after)
     t0 = time.monotonic()
     last_pub = [t0]
-    # Prazo absoluto: hora da última publicação de todas as agendas + drain.
-    # Mesmo com uma janela cheia e o broker parado, o publicador termina por
-    # si (secção 5.2).
-    last_rel = max([(count - 1) / rate for _, _, count, rate in flows if count > 0] or [0.0])
-    hard_end = t0 + last_rel + drain
+    last_ack[0] = t0
+    # Com a janela cheia, só desistimos se o broker não confirmar nada durante
+    # este tempo: um broker parado não pode prender o publicador.
+    stall = max(drain, 5.0)
     workers = [threading.Thread(target=flow_loop, args=(i,) + f, daemon=True)
                for i, f in enumerate(flows)]
     for w in workers:

@@ -479,8 +479,6 @@ class Broker:
             # Karn: só um pacote nunca retransmitido dá uma amostra de RTT.
             if state is not None and state["retx"] == 0 and addr in self.est:
                 self.est[addr].sample(time.monotonic() - state["first"])
-            elif state is not None and addr in self.est:
-                self.est[addr].keep_backoff(state["retx"])
             # Abriu espaço na janela: seguem os que estavam à espera.
             self._fill_window(addr, out)
             if not pending:
