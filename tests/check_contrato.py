@@ -19,6 +19,26 @@ def check(name, ok, detail=""):
 from comum import free_port
 
 
+def da_stdlib(nome):
+    if hasattr(sys, "stdlib_module_names"):
+        return nome in sys.stdlib_module_names
+    import importlib.util, sysconfig
+    if nome in sys.builtin_module_names:
+        return True
+    try:
+        spec = importlib.util.find_spec(nome)
+    except (ImportError, ValueError):
+        return False
+    if spec is None or not spec.origin:
+        return False
+    if spec.origin in ("built-in", "frozen"):
+        return True
+    stdlib = os.path.realpath(sysconfig.get_paths()["stdlib"])
+    origem = os.path.realpath(spec.origin)
+    return origem.startswith(stdlib + os.sep) and "site-packages" not in origem \
+        and "dist-packages" not in origem
+
+
 def estatico():
     print("Estático")
     raw = open(RUN, "rb").read()
@@ -48,7 +68,7 @@ def estatico():
                         and n.value != "0.0.0.0":
                     ips.append((f, n.lineno, n.value))
     check("C6 só biblioteca padrão ou módulos do próprio projeto",
-          all(m in sys.stdlib_module_names or m in local for m in mods), ", ".join(sorted(mods)))
+          all(da_stdlib(m) or m in local for m in mods), ", ".join(sorted(mods)))
     check("C7 nenhuma biblioteca proibida (serialização, pub/sub, fiabilidade UDP)",
           not (mods & PROIBIDOS), ", ".join(sorted(mods & PROIBIDOS)) or "nenhuma")
     check("C8 sem portas fixas no código (inteiros em 1024..65534)", not ints, str(ints[:3]) if ints else "nenhum")
