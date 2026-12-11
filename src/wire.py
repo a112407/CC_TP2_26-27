@@ -4,7 +4,7 @@ SEQ_MASK = SEQ_MOD - 1
 
 # Temporizadores e janela do EventCast (valores a justificar no relatório).
 RTO_INITIAL = 0.25   # RTO antes da primeira amostra de RTT (s)
-RTO_MIN = 0.05       # limite inferior do RTO (s): numa LAN o RTT é ~1 ms
+RTO_MIN = 0.05       # limite inferior do RTO (s): numa LAN o RTT é ~0,1 ms
 RTO_MAX = 2.0        # limite superior do RTO, também após o recuo exponencial (s)
 WINDOW = 32          # máx. de DATA por confirmar por destino (selective repeat)
 HANDSHAKE_TIMEOUT = 10.0  # prazo para a resposta do broker a HELLO/REG/SUB/UNSUB (s)
